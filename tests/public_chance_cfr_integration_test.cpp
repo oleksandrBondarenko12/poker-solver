@@ -10,6 +10,7 @@
 #include "poker_solver/tree/extensive_game_tree.h"
 #include "poker_solver/core/card_deck.h"
 #include "poker_solver/core/canonical_flop_isomorphism.h"
+#include "poker_solver/kuhn/kuhn_game_setup.h"
 #include <memory>
 #include <fstream>    // For load_json_file AND std::ofstream
 #include <iostream>   // For std::cout
@@ -790,4 +791,109 @@ TEST_F(CfrPlusSolverIntegrationTest, CfrPlusMathematicalConvergenceTest) {
     // Final exploitability must be near machine-epsilon Nash equilibrium (< 0.001%)
     EXPECT_LT(prev_exploitability, 0.001);
     std::cout << "========================================================\n" << std::endl;
+}
+
+TEST_F(CfrPlusSolverIntegrationTest, KuhnPokerAnalyticalEquilibriumTest) {
+    namespace kuhn = poker_solver::kuhn;
+    namespace config = poker_solver::config;
+
+    auto game_tree = kuhn::build_kuhn_game_tree();
+    auto range_p0 = kuhn::get_kuhn_initial_range(50);
+    auto range_p1 = kuhn::get_kuhn_initial_range(51);
+
+    // 5 dummy board cards disjoint from {0, 1, 2, 50, 51}
+    std::vector<int> dummy_board = {10, 11, 12, 13, 14};
+    uint64_t board_mask = core::Card::CardIntsToUint64(dummy_board);
+
+    auto phm = std::make_shared<ranges::PrivateHandManager>(
+        std::vector<std::vector<core::PrivateHand>>{range_p0, range_p1}, board_mask);
+    auto kuhn_eval = std::make_shared<kuhn::KuhnHandEvaluator>();
+    auto rrm = std::make_shared<ranges::RiverRangeManager>(kuhn_eval);
+
+    config::GameTreeBuildingSettings build_settings{
+        config::StreetSetting({}, {}, {}, false), config::StreetSetting({}, {}, {}, false),
+        config::StreetSetting({}, {}, {}, false), config::StreetSetting({}, {}, {}, false),
+        config::StreetSetting({}, {}, {}, false), config::StreetSetting({}, {}, {}, false)};
+    config::Rule rule(deck_, 1.0, 1.0, core::GameRound::kRiver, dummy_board, 2.0, 1.0, 1.0, 0.67, build_settings, 1);
+
+    solver::CfrPlusSolver::Config cfg;
+    cfg.iteration_limit = 5000;
+    cfg.num_threads = 1;
+
+    solver::CfrPlusSolver kuhn_solver(game_tree, phm, rrm, rule, cfg);
+    ASSERT_NO_THROW(kuhn_solver.Train());
+
+    // 1. Verify exact analytical game value: EV(P0) = -1/18, EV(P1) = +1/18
+    auto evs = kuhn_solver.ComputeEV();
+    constexpr double kExpectedP0Ev = -1.0 / 18.0;
+    constexpr double kExpectedP1Ev = +1.0 / 18.0;
+
+    std::cout << "\n========================================================" << std::endl;
+    std::cout << "KUHN POKER ANALYTICAL EQUILIBRIUM VERIFICATION:" << std::endl;
+    std::cout << "  Player 0 EV: " << std::fixed << std::setprecision(8) << evs[0]
+              << " (Analytical: " << kExpectedP0Ev << ")" << std::endl;
+    std::cout << "  Player 1 EV: " << std::fixed << std::setprecision(8) << evs[1]
+              << " (Analytical: " << kExpectedP1Ev << ")" << std::endl;
+    std::cout << "  Zero-Sum:    " << std::scientific << std::setprecision(4) << (evs[0] + evs[1]) << std::endl;
+
+    EXPECT_NEAR(evs[0], kExpectedP0Ev, 1e-4);
+    EXPECT_NEAR(evs[1], kExpectedP1Ev, 1e-4);
+    EXPECT_NEAR(evs[0] + evs[1], 0.0, 1e-12);
+
+    // 2. Verify exploitability -> 0
+    std::vector<std::vector<double>> initial_reach = {
+        phm->GetInitialReachProbs(0), phm->GetInitialReachProbs(1)};
+    solver::BestResponseCalculator br_calc(game_tree, phm, rrm, board_mask);
+    auto br_res = br_calc.ComputeExploitabilityDetailed(initial_reach, 2.0);
+    std::cout << "  Exploitability: " << std::fixed << std::setprecision(6)
+              << br_res.exploitability_percent << "%" << std::endl;
+    EXPECT_LT(br_res.exploitability_percent, 0.01);
+
+    // 3. Verify closed-form Nash strategies at all 4 action nodes
+    core::NodeRef root = game_tree->GetRoot();
+    auto root_edges = game_tree->GetActionEdges(root.index);
+    core::NodeRef p1_facing_chk = root_edges[0].child;
+    core::NodeRef p1_facing_bet = root_edges[1].child;
+    core::NodeRef p0_facing_bet = game_tree->GetActionEdges(p1_facing_chk.index)[1].child;
+
+    const auto& s_root = game_tree->GetTrainable(root.index, board_mask, 2, 3)->GetAverageStrategy();
+    const auto& s_p1_chk = game_tree->GetTrainable(p1_facing_chk.index, board_mask, 2, 3)->GetAverageStrategy();
+    const auto& s_p1_bet = game_tree->GetTrainable(p1_facing_bet.index, board_mask, 2, 3)->GetAverageStrategy();
+    const auto& s_p0_bet = game_tree->GetTrainable(p0_facing_bet.index, board_mask, 2, 3)->GetAverageStrategy();
+
+    // Hand indices: 0 = Jack, 1 = Queen, 2 = King
+    // Actions: index 0 = Check/Fold, index 1 = Bet/Call
+    double alpha = s_root[0 * 2 + 1]; // P0 Jack Bet (bluff) frequency
+
+    std::cout << "  P0 Root (Bet freq):        J=" << s_root[0 * 2 + 1]
+              << ", Q=" << s_root[1 * 2 + 1] << ", K=" << s_root[2 * 2 + 1]
+              << " (3*alpha=" << 3.0 * alpha << ")" << std::endl;
+    std::cout << "  P1 vs Check (Bet freq):    J=" << s_p1_chk[0 * 2 + 1]
+              << " (1/3), Q=" << s_p1_chk[1 * 2 + 1]
+              << " (0), K=" << s_p1_chk[2 * 2 + 1] << " (1)" << std::endl;
+    std::cout << "  P1 vs Bet (Call freq):     J=" << s_p1_bet[0 * 2 + 1]
+              << " (0), Q=" << s_p1_bet[1 * 2 + 1]
+              << " (1/3), K=" << s_p1_bet[2 * 2 + 1] << " (1)" << std::endl;
+    std::cout << "  P0 vs Bet (Call freq):     J=" << s_p0_bet[0 * 2 + 1]
+              << " (0), Q=" << s_p0_bet[1 * 2 + 1]
+              << " (alpha+1/3=" << (alpha + 1.0 / 3.0) << "), K=" << s_p0_bet[2 * 2 + 1] << " (1)" << std::endl;
+    std::cout << "========================================================\n" << std::endl;
+
+    // Player 1 unique Nash equilibrium frequencies
+    EXPECT_NEAR(s_p1_chk[0 * 2 + 1], 1.0 / 3.0, 2e-3); // P1 J bluffs 1/3 after Check
+    EXPECT_NEAR(s_p1_chk[1 * 2 + 1], 0.0, 2e-3);       // P1 Q checks 100% after Check
+    EXPECT_NEAR(s_p1_chk[2 * 2 + 1], 1.0, 2e-3);       // P1 K bets 100% after Check
+
+    EXPECT_NEAR(s_p1_bet[0 * 2 + 1], 0.0, 2e-3);       // P1 J folds 100% vs Bet
+    EXPECT_NEAR(s_p1_bet[1 * 2 + 1], 1.0 / 3.0, 2e-3); // P1 Q calls 1/3 vs Bet
+    EXPECT_NEAR(s_p1_bet[2 * 2 + 1], 1.0, 2e-3);       // P1 K calls 100% vs Bet
+
+    // Player 0 analytical Nash equilibrium relations (parameterized by alpha in [0, 1/3])
+    EXPECT_GE(alpha, -1e-3);
+    EXPECT_LE(alpha, 1.0 / 3.0 + 1e-3);
+    EXPECT_NEAR(s_root[1 * 2 + 1], 0.0, 2e-3);               // P0 Q checks 100% at root
+    EXPECT_NEAR(s_root[2 * 2 + 1], 3.0 * alpha, 5e-3);       // P0 K bets 3*alpha at root
+    EXPECT_NEAR(s_p0_bet[0 * 2 + 1], 0.0, 2e-3);             // P0 J folds 100% vs Bet
+    EXPECT_NEAR(s_p0_bet[1 * 2 + 1], alpha + 1.0 / 3.0, 5e-3); // P0 Q calls alpha + 1/3 vs Bet
+    EXPECT_NEAR(s_p0_bet[2 * 2 + 1], 1.0, 2e-3);             // P0 K calls 100% vs Bet
 }
