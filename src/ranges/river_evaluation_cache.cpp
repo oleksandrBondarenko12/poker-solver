@@ -4,8 +4,10 @@
 
 #include <algorithm> // For std::sort
 #include <atomic>
-#include <bit>       // For std::popcount (C++20) - include if using
+#include <bit>       // For std::popcount, std::countr_zero (C++20)
 #include <iostream>  // For std::cout, std::cerr
+#include <limits>
+#include <omp.h>
 #include <sstream>
 #include <stdexcept>
 #include <utility> // For std::move
@@ -38,6 +40,8 @@ struct CacheKeyHash {
 // Thread-local caches to completely eliminate lock contention
 static thread_local std::unordered_map<CacheKey, std::vector<EvaluatedRiverCombo>, CacheKeyHash> tl_player_0_cache;
 static thread_local std::unordered_map<CacheKey, std::vector<EvaluatedRiverCombo>, CacheKeyHash> tl_player_1_cache;
+static thread_local std::unordered_map<CacheKey, std::vector<CompactRiverCombo>, CacheKeyHash> tl_compact_player_0_cache;
+static thread_local std::unordered_map<CacheKey, std::vector<CompactRiverCombo>, CacheKeyHash> tl_compact_player_1_cache;
 } // namespace
 
 // --- Constructor ---
@@ -203,6 +207,179 @@ const std::vector<EvaluatedRiverCombo> &RiverRangeManager::calculate_and_cache_r
   auto &cache = (player_index == 0) ? tl_player_0_cache : tl_player_1_cache;
   CacheKey key{instance_id_, river_board_mask};
   auto result = cache.emplace(key, std::move(calculated_combos));
+  return result.first->second;
+}
+
+std::vector<CompactRiverCombo> RiverRangeManager::build_compact_combos(
+    const std::vector<core::PrivateHand> &initial_player_range,
+    uint64_t clean_board_mask) const {
+  std::vector<CompactRiverCombo> combos;
+  combos.reserve(initial_player_range.size());
+
+  for (size_t i = 0; i < initial_player_range.size(); ++i) {
+    const core::PrivateHand &hand = initial_player_range[i];
+    uint64_t private_mask = hand.GetBoardMask();
+    if (core::Card::DoBoardsOverlap(private_mask, clean_board_mask)) {
+      continue;
+    }
+    int raw_rank = evaluator_->GetHandRank(private_mask, clean_board_mask);
+    uint16_t packed_rank =
+        (raw_rank == eval::TableHandEvaluator::kInvalidRank || raw_rank < 0 ||
+         raw_rank > static_cast<int>(std::numeric_limits<uint16_t>::max()))
+            ? std::numeric_limits<uint16_t>::max()
+            : static_cast<uint16_t>(raw_rank);
+    combos.push_back(CompactRiverCombo{
+        packed_rank,
+        static_cast<uint16_t>(i),
+        static_cast<uint8_t>(hand.Card1Int()),
+        static_cast<uint8_t>(hand.Card2Int()),
+        0});
+  }
+
+  std::sort(combos.begin(), combos.end(),
+            [](const CompactRiverCombo &lhs, const CompactRiverCombo &rhs) {
+              return lhs.rank > rhs.rank;
+            });
+  return combos;
+}
+
+void RiverRangeManager::precompute_compact_river_cache(
+    uint64_t initial_board_mask,
+    const std::vector<core::PrivateHand> &range_0,
+    const std::vector<core::PrivateHand> &range_1) {
+  uint64_t clean_init = initial_board_mask & 0x000FFFFFFFFFFFFFULL;
+  int board_cards = std::popcount(clean_init);
+
+  if (precomputed_board_cards_ == board_cards &&
+      precomputed_initial_board_ == clean_init &&
+      precomputed_range_sizes_[0] == range_0.size() &&
+      precomputed_range_sizes_[1] == range_1.size()) {
+    return;
+  }
+
+  precomputed_initial_board_ = clean_init;
+  precomputed_range_sizes_[0] = range_0.size();
+  precomputed_range_sizes_[1] = range_1.size();
+
+  if (board_cards < 3 || board_cards > 5) {
+    precomputed_board_cards_ = 0;
+    flat_compact_cache_[0].clear();
+    flat_compact_cache_[1].clear();
+    return;
+  }
+
+  precomputed_board_cards_ = board_cards;
+  if (board_cards == 5) {
+    flat_compact_cache_[0].assign(1, {});
+    flat_compact_cache_[1].assign(1, {});
+    flat_compact_cache_[0][0] = build_compact_combos(range_0, clean_init);
+    flat_compact_cache_[1][0] = build_compact_combos(range_1, clean_init);
+  } else if (board_cards == 4) {
+    flat_compact_cache_[0].assign(52, {});
+    flat_compact_cache_[1].assign(52, {});
+#pragma omp parallel for schedule(dynamic)
+    for (int r = 0; r < 52; ++r) {
+      uint64_t r_bit = 1ULL << r;
+      if ((clean_init & r_bit) != 0)
+        continue;
+      uint64_t final_mask = clean_init | r_bit;
+      flat_compact_cache_[0][r] = build_compact_combos(range_0, final_mask);
+      flat_compact_cache_[1][r] = build_compact_combos(range_1, final_mask);
+    }
+  } else {
+    flat_compact_cache_[0].assign(52 * 52, {});
+    flat_compact_cache_[1].assign(52 * 52, {});
+    std::vector<std::pair<int, int>> pairs;
+    pairs.reserve(1176);
+    for (int c1 = 0; c1 < 52; ++c1) {
+      if ((clean_init & (1ULL << c1)) != 0)
+        continue;
+      for (int c2 = c1 + 1; c2 < 52; ++c2) {
+        if ((clean_init & (1ULL << c2)) != 0)
+          continue;
+        pairs.emplace_back(c1, c2);
+      }
+    }
+#pragma omp parallel for schedule(dynamic)
+    for (size_t idx = 0; idx < pairs.size(); ++idx) {
+      int c1 = pairs[idx].first;
+      int c2 = pairs[idx].second;
+      int slot = c1 * 52 + c2;
+      uint64_t final_mask = clean_init | (1ULL << c1) | (1ULL << c2);
+      flat_compact_cache_[0][slot] = build_compact_combos(range_0, final_mask);
+      flat_compact_cache_[1][slot] = build_compact_combos(range_1, final_mask);
+    }
+  }
+}
+
+const std::vector<CompactRiverCombo> &RiverRangeManager::get_compact_river_combos(
+    size_t player_index,
+    const std::vector<core::PrivateHand> &initial_player_range,
+    uint64_t river_board_mask) {
+  if (player_index > 1) {
+    throw std::out_of_range("Invalid player index for RiverRangeManager: " +
+                            std::to_string(player_index));
+  }
+
+  uint64_t clean_final = river_board_mask & 0x000FFFFFFFFFFFFFULL;
+  if (precomputed_board_cards_ == 5 &&
+      clean_final == precomputed_initial_board_ &&
+      initial_player_range.size() == precomputed_range_sizes_[player_index]) {
+    return flat_compact_cache_[player_index][0];
+  } else if (precomputed_board_cards_ == 4 &&
+             initial_player_range.size() == precomputed_range_sizes_[player_index] &&
+             (clean_final & precomputed_initial_board_) == precomputed_initial_board_) {
+    uint64_t rc_code = (river_board_mask >> 58) & 0x3FULL;
+    int r = -1;
+    if (rc_code >= 1 && rc_code <= 52) {
+      r = static_cast<int>(rc_code - 1);
+    } else {
+      uint64_t diff = clean_final ^ precomputed_initial_board_;
+      if (std::popcount(diff) == 1) {
+        r = std::countr_zero(diff);
+      }
+    }
+    if (r >= 0 && r < 52 && !flat_compact_cache_[player_index][r].empty()) {
+      return flat_compact_cache_[player_index][r];
+    }
+  } else if (precomputed_board_cards_ == 3 &&
+             initial_player_range.size() == precomputed_range_sizes_[player_index] &&
+             (clean_final & precomputed_initial_board_) == precomputed_initial_board_) {
+    uint64_t tc_code = (river_board_mask >> 52) & 0x3FULL;
+    uint64_t rc_code = (river_board_mask >> 58) & 0x3FULL;
+    int c1 = -1, c2 = -1;
+    if (tc_code >= 1 && tc_code <= 52 && rc_code >= 1 && rc_code <= 52) {
+      c1 = static_cast<int>(tc_code - 1);
+      c2 = static_cast<int>(rc_code - 1);
+    } else {
+      uint64_t diff = clean_final ^ precomputed_initial_board_;
+      if (std::popcount(diff) == 2) {
+        c1 = std::countr_zero(diff);
+        c2 = std::countr_zero(diff & (diff - 1));
+      }
+    }
+    if (c1 >= 0 && c2 >= 0 && c1 != c2) {
+      if (c1 > c2)
+        std::swap(c1, c2);
+      int slot = c1 * 52 + c2;
+      if (!flat_compact_cache_[player_index][slot].empty()) {
+        return flat_compact_cache_[player_index][slot];
+      }
+    }
+  }
+
+  auto &cache =
+      (player_index == 0) ? tl_compact_player_0_cache : tl_compact_player_1_cache;
+  CacheKey key{instance_id_, clean_final};
+  auto it = cache.find(key);
+  if (it != cache.end()) {
+    return it->second;
+  }
+
+  if (std::popcount(clean_final) != 5) {
+    throw std::invalid_argument("River board mask must represent exactly 5 cards.");
+  }
+  auto result = cache.emplace(key, build_compact_combos(initial_player_range, clean_final));
   return result.first->second;
 }
 

@@ -16,6 +16,8 @@ class Trainable {
 public:
   virtual ~Trainable() = default;
 
+  virtual bool is_discounted_cfr() const { return false; }
+
   virtual const std::vector<double> &GetCurrentStrategy() const = 0;
   virtual const std::vector<double> &GetAverageStrategy() const = 0;
 

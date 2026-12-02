@@ -23,6 +23,12 @@ using json = nlohmann::json;
 namespace poker_solver {
 namespace solver {
 
+enum class SolverAlgorithm {
+  kCfrPlus = 0,
+  kDcfr = 1,
+  kPcfrPlus = 2,
+};
+
 class CfrPlusSolver : public Solver {
  public:
   struct Config {
@@ -32,6 +38,12 @@ class CfrPlusSolver : public Solver {
     std::function<void(int, double)> exploitability_callback;
     double target_exploitability;  // If > 0.0, stop when exploitability <= target_exploitability
     int exploitability_interval;   // Iteration interval to check exploitability (default: 25)
+    bool use_dcfr;                 // Use Discounted CFR instead of CFR+
+    SolverAlgorithm algorithm;
+    bool enable_rbp;
+    int rbp_warmup_iterations;
+    int rbp_full_interval;
+    float rbp_threshold;
 
     Config()
         : iteration_limit(1000),
@@ -39,7 +51,13 @@ class CfrPlusSolver : public Solver {
           progress_callback(nullptr),
           exploitability_callback(nullptr),
           target_exploitability(0.0),
-          exploitability_interval(25) {}
+          exploitability_interval(25),
+          use_dcfr(false),
+          algorithm(SolverAlgorithm::kCfrPlus),
+          enable_rbp(false),
+          rbp_warmup_iterations(20),
+          rbp_full_interval(10),
+          rbp_threshold(-1e-4f) {}
   };
 
   CfrPlusSolver(std::shared_ptr<tree::GameTree> game_tree,
@@ -125,6 +143,52 @@ class CfrPlusSolver : public Solver {
       uint64_t current_board_mask,
       double* out_utility);
 
+  void cfr_train_utility(
+      core::NodeRef node,
+      const float* reach_probs_0,
+      const float* reach_probs_1,
+      int traverser,
+      int iteration,
+      uint64_t current_board_mask,
+      bool is_top_chance,
+      float* out_utility);
+
+  void cfr_train_action_node(
+      uint32_t node_idx,
+      const float* reach_probs_0,
+      const float* reach_probs_1,
+      int traverser,
+      int iteration,
+      uint64_t current_board_mask,
+      bool is_top_chance,
+      float* out_utility);
+
+  void cfr_train_chance_node(
+      uint32_t node_idx,
+      const float* reach_probs_0,
+      const float* reach_probs_1,
+      int traverser,
+      int iteration,
+      uint64_t current_board_mask,
+      bool is_top_chance,
+      float* out_utility);
+
+  void cfr_train_showdown_node(
+      uint32_t node_idx,
+      const float* reach_probs_0,
+      const float* reach_probs_1,
+      int traverser,
+      uint64_t current_board_mask,
+      float* out_utility);
+
+  void cfr_train_terminal_node(
+      uint32_t node_idx,
+      const float* reach_probs_0,
+      const float* reach_probs_1,
+      int traverser,
+      uint64_t current_board_mask,
+      float* out_utility);
+
   json dump_strategy_recursive(
       core::NodeRef node,
       bool dump_evs,
@@ -142,7 +206,10 @@ class CfrPlusSolver : public Solver {
   core::Deck deck_; 
   Config config_;
   std::atomic<bool> stop_signal_{false};
-  bool evs_calculated_ = false; 
+  bool evs_calculated_ = false;
+  bool effective_use_dcfr_ = false;
+  SolverAlgorithm effective_algorithm_ = SolverAlgorithm::kCfrPlus;
+  bool effective_enable_rbp_ = false;
   const size_t num_players_ = 2; 
   double initial_pot_ = 2.0;
   double last_exploitability_ = 100.0;

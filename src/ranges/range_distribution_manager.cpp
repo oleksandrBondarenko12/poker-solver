@@ -68,22 +68,31 @@ PrivateHandManager::PrivateHandManager(
     }
   }
 
+  for (size_t player_idx = 0; player_idx < num_players_; ++player_idx) {
+    const auto &range = player_ranges_[player_idx];
+    size_t n = range.size();
+    same_hand_opp_idx_[player_idx].resize(n, -1);
+    hand_card1_[player_idx].resize(n);
+    hand_card2_[player_idx].resize(n);
+    hand_masks_[player_idx].resize(n);
+    size_t opp_idx = 1 - player_idx;
+    for (size_t hand_idx = 0; hand_idx < n; ++hand_idx) {
+      const core::PrivateHand &hand = range[hand_idx];
+      hand_card1_[player_idx][hand_idx] = static_cast<uint8_t>(hand.Card1Int());
+      hand_card2_[player_idx][hand_idx] = static_cast<uint8_t>(hand.Card2Int());
+      hand_masks_[player_idx][hand_idx] = hand.GetBoardMask();
+      auto it = hand_hash_to_indices_.find(hasher(hand));
+      if (it != hand_hash_to_indices_.end() && it->second[opp_idx].has_value()) {
+        same_hand_opp_idx_[player_idx][hand_idx] = static_cast<int>(*it->second[opp_idx]);
+      }
+    }
+  }
+
   // --- Calculate Initial Reach Probabilities ---
   calculate_initial_reach_probs();
 
   // --- Precompute Suit Swap Hand Index Mappings ---
   compute_suit_swap_indices();
-}
-
-const std::vector<core::PrivateHand> &
-PrivateHandManager::get_player_range(size_t player_index) const {
-  if (player_index >= num_players_) {
-    std::ostringstream oss;
-    oss << "Invalid player index: " << player_index << ". Must be less than "
-        << num_players_ << ".";
-    throw std::out_of_range(oss.str());
-  }
-  return player_ranges_[player_index];
 }
 
 std::optional<size_t>
@@ -95,27 +104,14 @@ PrivateHandManager::get_opponent_hand_index(size_t from_player_index,
       from_hand_index >= player_ranges_[from_player_index].size()) {
     return std::nullopt; // Invalid input indices
   }
-
-  const core::PrivateHand &source_hand =
-      player_ranges_[from_player_index][from_hand_index];
-  std::hash<core::PrivateHand> hasher;
-  std::size_t hand_hash = hasher(source_hand);
-
-  auto it = hand_hash_to_indices_.find(hand_hash);
-  if (it == hand_hash_to_indices_.end()) {
-    // This might happen if a hand exists for one player but not the other
-    // (e.g., asymmetric ranges after filtering or initial setup)
+  if (from_player_index == to_player_index) {
+    return from_hand_index;
+  }
+  int idx = same_hand_opp_idx_[from_player_index][from_hand_index];
+  if (idx < 0) {
     return std::nullopt;
   }
-
-  // Return the optional index stored for the target player
-  // Check bounds just in case vector wasn't initialized correctly (shouldn't
-  // happen)
-  if (to_player_index < it->second.size()) {
-    return it->second[to_player_index];
-  } else {
-    return std::nullopt;
-  }
+  return static_cast<size_t>(idx);
 }
 
 // Calculates initial reach probabilities considering initial board card

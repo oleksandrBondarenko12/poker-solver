@@ -1,10 +1,15 @@
 #include "poker_solver/tree/extensive_game_tree.h"
+#include "poker_solver/core/canonical_flop_isomorphism.h"
 #include "poker_solver/core/poker_card.h"
+#include "poker_solver/ranges/range_distribution_manager.h"
 #include "poker_solver/tree/street_betting_rule.h"
 #include "poker_solver/solver/information_set_strategy.h"
 #include "poker_solver/solver/discounted_cfr_engine.h"
 
 #include <algorithm>
+#include <bit>
+#include <cstdlib>
+#include <deque>
 #include <string>
 #include <optional>
 #include <vector>
@@ -27,6 +32,11 @@ namespace solver = poker_solver::solver;
 
 namespace poker_solver {
 namespace tree {
+
+struct TrainableArena {
+  std::vector<float> slab;
+  std::deque<solver::DiscountedCfrTrainable> trainables;
+};
 
 // --- Tree Node Creation Helpers ---
 
@@ -82,6 +92,14 @@ void GameTree::build_action_node(uint32_t node_idx, const std::vector<core::Game
 }
 
 solver::Trainable* GameTree::get_trainable(uint32_t action_idx, uint64_t canonical_board_mask, size_t num_actions, size_t num_hands) {
+    int slot = compute_flat_slot(action_idx, canonical_board_mask);
+    if (slot >= 0) {
+        solver::Trainable* fast_ptr = fast_slots_[action_idx][static_cast<size_t>(slot)];
+        if (fast_ptr != nullptr) {
+            return fast_ptr;
+        }
+    }
+
     if (action_idx >= action_trainables_.size()) {
         std::lock_guard<std::mutex> global_lock(trainables_mutex_);
         while (action_trainables_.size() <= action_idx) {
@@ -136,6 +154,14 @@ std::shared_ptr<solver::Trainable> GameTree::get_trainable_shared(uint32_t actio
             return it->second;
         }
     }
+
+    int slot = compute_flat_slot(action_idx, canonical_board_mask);
+    if (slot >= 0) {
+        solver::Trainable* fast_ptr = fast_slots_[action_idx][static_cast<size_t>(slot)];
+        if (fast_ptr != nullptr && trainable_arena_) {
+            return std::shared_ptr<solver::Trainable>(trainable_arena_, fast_ptr);
+        }
+    }
     
     {
         std::unique_lock<std::shared_mutex> write_lock(node_mutex);
@@ -160,8 +186,167 @@ void GameTree::set_trainable(uint32_t action_idx, uint64_t canonical_board_mask,
         }
     }
     
-    std::unique_lock<std::shared_mutex> write_lock(*action_mutexes_[action_idx]);
-    action_trainables_[action_idx][canonical_board_mask] = trainable;
+    {
+        std::unique_lock<std::shared_mutex> write_lock(*action_mutexes_[action_idx]);
+        action_trainables_[action_idx][canonical_board_mask] = trainable;
+    }
+
+    int slot = compute_flat_slot(action_idx, canonical_board_mask);
+    if (slot >= 0) {
+        fast_slots_[action_idx][static_cast<size_t>(slot)] = trainable.get();
+    }
+}
+
+void GameTree::preallocate_flat_trainables(uint64_t initial_board_mask,
+                                           const ranges::PrivateHandManager& phm,
+                                           bool allocate_last_regret) {
+    uint64_t clean_init = initial_board_mask & 0x000FFFFFFFFFFFFFULL;
+    int num_board_cards = std::popcount(clean_init);
+    if (num_board_cards < 3 || num_board_cards > 5) {
+        return;
+    }
+
+    size_t h0 = phm.num_hands(0);
+    size_t h1 = phm.num_hands(1);
+    if (flat_initial_board_cards_ == num_board_cards &&
+        flat_initial_board_mask_ == clean_init &&
+        flat_hand_counts_[0] == h0 &&
+        flat_hand_counts_[1] == h1 &&
+        (!allocate_last_regret || flat_has_last_regret_)) {
+        return;
+    }
+
+    flat_initial_board_cards_ = num_board_cards;
+    flat_initial_board_mask_ = clean_init;
+    flat_hand_counts_ = {h0, h1};
+    flat_has_last_regret_ = allocate_last_regret;
+    fast_slots_.assign(action_players_.size(), {});
+
+    std::vector<std::vector<uint8_t>> queued(action_players_.size());
+    struct SlotAlloc {
+        uint32_t action_idx;
+        int slot;
+        size_t num_actions;
+        size_t num_hands;
+    };
+    std::vector<SlotAlloc> pending;
+    const bool no_turn_iso = (std::getenv("NO_TURN_ISO") != nullptr);
+
+    auto collect = [&](auto& self, core::NodeRef node, uint64_t board_mask, int deals) -> void {
+        if (node == core::kNullNode) return;
+        if (node.type == core::GameTreeNodeType::kAction) {
+            uint32_t idx = node.index;
+            if (idx >= action_players_.size()) return;
+
+            size_t slot_vec_size = (deals == 0) ? 1 : ((deals == 1) ? 52 : 52 * 52);
+            if (fast_slots_[idx].empty()) {
+                fast_slots_[idx].assign(slot_vec_size, nullptr);
+                queued[idx].assign(slot_vec_size, 0);
+            }
+
+            int slot = -1;
+            if (deals == 0) {
+                slot = 0;
+            } else if (deals == 1) {
+                if (num_board_cards == 3) {
+                    slot = static_cast<int>(((board_mask >> 52) & 0x3FULL) - 1);
+                } else {
+                    slot = static_cast<int>(((board_mask >> 58) & 0x3FULL) - 1);
+                }
+            } else if (deals == 2 && num_board_cards == 3) {
+                int tc = static_cast<int>(((board_mask >> 52) & 0x3FULL) - 1);
+                int rc = static_cast<int>(((board_mask >> 58) & 0x3FULL) - 1);
+                if (tc >= 0 && tc < 52 && rc >= 0 && rc < 52) {
+                    slot = tc * 52 + rc;
+                }
+            }
+
+            if (slot < 0 || static_cast<size_t>(slot) >= fast_slots_[idx].size()) {
+                return;
+            }
+            if (queued[idx][static_cast<size_t>(slot)]) {
+                return;
+            }
+            queued[idx][static_cast<size_t>(slot)] = 1;
+
+            auto& map = action_trainables_[idx];
+            auto it = map.find(board_mask);
+            if (it != map.end()) {
+                fast_slots_[idx][static_cast<size_t>(slot)] = it->second.get();
+            } else {
+                size_t num_actions = action_num_edges_[idx];
+                size_t num_hands = phm.num_hands(action_players_[idx]);
+                if (num_actions > 0 && num_hands > 0) {
+                    pending.push_back({idx, slot, num_actions, num_hands});
+                }
+            }
+
+            for (const auto& edge : get_action_edges(idx)) {
+                self(self, edge.child, board_mask, deals);
+            }
+        } else if (node.type == core::GameTreeNodeType::kChance) {
+            core::NodeRef child = chance_children_[node.index];
+            if (child == core::kNullNode) return;
+            core::GameRound round_after = chance_rounds_[node.index];
+            if (round_after == core::GameRound::kFlop) return;
+
+            uint64_t turn_card_code = (board_mask >> 52) & 0x3FULL;
+            uint64_t prior_street_mask =
+                (turn_card_code > 0)
+                    ? ((board_mask & 0x000FFFFFFFFFFFFFULL) &
+                       ~(1ULL << (turn_card_code - 1)))
+                    : clean_init;
+            std::array<int, 4> initial_iso =
+                utils::FlopIsomorphism::GetSuitIsoOffset(prior_street_mask);
+            std::array<int, 4> current_iso_offset =
+                no_turn_iso
+                    ? std::array<int, 4>{0, 0, 0, 0}
+                    : utils::FlopIsomorphism::GetSuitIsoOffset(board_mask);
+            for (int s = 0; s < 4; ++s) {
+                if (current_iso_offset[s] < 0) {
+                    int canon = s + current_iso_offset[s];
+                    int initial_canon = (initial_iso[s] < 0) ? (s + initial_iso[s]) : s;
+                    int initial_canon_target =
+                        (initial_iso[canon] < 0) ? (canon + initial_iso[canon]) : canon;
+                    if (initial_canon != initial_canon_target ||
+                        !phm.IsSuitPairSymmetric(canon, s)) {
+                        current_iso_offset[s] = 0;
+                    }
+                }
+            }
+
+            for (int c = 0; c < 52; ++c) {
+                if (core::Card::DoBoardsOverlap(1ULL << c, board_mask)) continue;
+                if (current_iso_offset[c % 4] < 0) continue;
+                uint64_t next_board = core::encode_next_board_mask(board_mask, round_after, c);
+                self(self, child, next_board, deals + 1);
+            }
+        }
+    };
+
+    collect(collect, root_, clean_init, 0);
+
+    const size_t buffers_per_entry = allocate_last_regret ? 3 : 2;
+    size_t total_floats = 0;
+    for (const auto& entry : pending) {
+        total_floats += buffers_per_entry * entry.num_actions * entry.num_hands;
+    }
+
+    trainable_arena_ = std::make_shared<TrainableArena>();
+    trainable_arena_->slab.assign(total_floats, 0.0f);
+    float* base_ptr = trainable_arena_->slab.data();
+    size_t offset = 0;
+    for (const auto& entry : pending) {
+        size_t n = entry.num_actions * entry.num_hands;
+        float* reg_ptr = base_ptr + offset;
+        float* strat_ptr = reg_ptr + n;
+        float* last_reg_ptr = allocate_last_regret ? (strat_ptr + n) : nullptr;
+        offset += buffers_per_entry * n;
+        trainable_arena_->trainables.emplace_back(
+            entry.num_actions, entry.num_hands, reg_ptr, strat_ptr, last_reg_ptr);
+        fast_slots_[entry.action_idx][static_cast<size_t>(entry.slot)] =
+            &trainable_arena_->trainables.back();
+    }
 }
 
 // --- Constructor (Dynamic Building) ---

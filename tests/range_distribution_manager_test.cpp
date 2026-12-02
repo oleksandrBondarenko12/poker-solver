@@ -274,6 +274,7 @@ TEST_F(PrivateHandManagerTest, SuitPairSymmetry) {
             EXPECT_TRUE(phm_sym.IsSuitPairSymmetric(s1, s2));
         }
     }
+    EXPECT_TRUE(phm_sym.IsAllSuitsSymmetric());
 
     // Add asymmetric combo (AdKd without AcKc) to P0
     int kd = Card::StringToInt("Kd").value();
@@ -284,5 +285,6 @@ TEST_F(PrivateHandManagerTest, SuitPairSymmetry) {
     // Diamonds (suit 1) and Clubs (suit 0) are NOT symmetric
     EXPECT_FALSE(phm_asym.IsSuitPairSymmetric(0, 1));
     EXPECT_FALSE(phm_asym.IsSuitPairSymmetric(1, 0));
+    EXPECT_FALSE(phm_asym.IsAllSuitsSymmetric());
 }
 

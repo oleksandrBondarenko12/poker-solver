@@ -32,6 +32,20 @@ TestScenario::TestScenario(const json& j_scenario, const core::Deck& deck) :
             solver_config.num_threads = get_json_value_or_default(j_sc, "threads", 8);
             solver_config.target_exploitability = get_json_value_or_default(j_sc, "target_exploitability", 0.0);
             solver_config.exploitability_interval = get_json_value_or_default(j_sc, "exploitability_interval", 25);
+            solver_config.use_dcfr = get_json_value_or_default(j_sc, "use_dcfr", false);
+            std::string alg_str = get_json_value_or_default(j_sc, "algorithm", "");
+            if (alg_str == "dcfr") {
+                solver_config.algorithm = solver::SolverAlgorithm::kDcfr;
+            } else if (alg_str == "pcfr_plus") {
+                solver_config.algorithm = solver::SolverAlgorithm::kPcfrPlus;
+            } else if (alg_str == "cfr_plus") {
+                solver_config.algorithm = solver::SolverAlgorithm::kCfrPlus;
+            }
+            solver_config.enable_rbp = get_json_value_or_default(j_sc, "enable_rbp", false);
+            solver_config.rbp_warmup_iterations = get_json_value_or_default(j_sc, "rbp_warmup_iterations", 20);
+            solver_config.rbp_full_interval = get_json_value_or_default(j_sc, "rbp_full_interval", 10);
+            solver_config.rbp_threshold = static_cast<float>(
+                get_json_value_or_default(j_sc, "rbp_threshold", -1e-4));
         }
 
         // Populate initial_board_ints_for_phm from the game_rule member

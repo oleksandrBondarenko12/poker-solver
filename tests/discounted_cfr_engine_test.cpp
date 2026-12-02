@@ -239,5 +239,120 @@ TEST_F(DiscountedCfrTrainableTest, DumpStrategyAndDumpEvs) {
     EXPECT_NEAR(dump_evs["evs"][0][1].get<double>(), -5.2, 1e-6);
 }
 
+// 10. FP32 arena storage consistency across CFR+, DCFR, and PCFR+
+TEST_F(DiscountedCfrTrainableTest, FloatArenaStorageConsistency) {
+    const size_t A = 3;
+    const size_t H = 2;
+
+    // CFR+ in float arena vs exact math
+    {
+        std::vector<float> reg(A * H, 0.0f);
+        std::vector<float> ssum(A * H, 0.0f);
+        DiscountedCfrTrainable t_float(A, H, reg.data(), ssum.data());
+        EXPECT_TRUE(t_float.has_float_storage());
+
+        float strat[A * H];
+        t_float.compute_current_strategy_soa_f(strat, false);
+        for (size_t i = 0; i < A * H; ++i) {
+            EXPECT_NEAR(strat[i], 1.0f / 3.0f, 1e-6f);
+        }
+
+        // Hand 0 utils: [10, 2, -5], reach = 0.5
+        // Hand 1 utils: [1, 4, 2], reach = 1.0
+        float child_utils[A * H] = {
+            10.0f, 1.0f,
+            2.0f,  4.0f,
+            -5.0f, 2.0f
+        };
+        float actor_reach[H] = {0.5f, 1.0f};
+        float node_util[H] = {
+            (10.0f + 2.0f - 5.0f) / 3.0f,
+            (1.0f + 4.0f + 2.0f) / 3.0f
+        };
+        t_float.accumulate_and_update_soa_f(
+            strat, actor_reach, 1.5f, child_utils, node_util, 1, 0, 0b111);
+
+        t_float.compute_current_strategy_soa_f(strat, false);
+        // Hand 0 positive regrets: 10 - 7/3 = 23/3, 2 - 7/3 = -1/3 -> 0, -5 - 7/3 = -22/3 -> 0 => [1, 0, 0]
+        EXPECT_NEAR(strat[0 * H + 0], 1.0f, 1e-6f);
+        EXPECT_NEAR(strat[1 * H + 0], 0.0f, 1e-6f);
+        EXPECT_NEAR(strat[2 * H + 0], 0.0f, 1e-6f);
+
+        // Average strategy matches uniform (iteration 1 had uniform strat)
+        const auto& avg = t_float.GetAverageStrategy();
+        for (size_t h = 0; h < H; ++h) {
+            double row_sum = 0.0;
+            for (size_t a = 0; a < A; ++a) {
+                row_sum += avg[h * A + a];
+                EXPECT_NEAR(avg[h * A + a], 1.0 / 3.0, 1e-6);
+            }
+            EXPECT_NEAR(row_sum, 1.0, 1e-9);
+        }
+
+        // CopyStateFrom float -> double and verify DumpStrategy
+        DiscountedCfrTrainable t_double(A, H);
+        t_double.CopyStateFrom(t_float);
+        EXPECT_EQ(t_double.GetCurrentStrategy(), t_float.GetCurrentStrategy());
+        EXPECT_EQ(t_double.GetAverageStrategy(), t_float.GetAverageStrategy());
+        json d = t_float.DumpStrategy(false);
+        ASSERT_TRUE(d.contains("strategy"));
+        EXPECT_EQ(d["strategy"].size(), H);
+    }
+
+    // DCFR retains negative regrets in float arena
+    {
+        std::vector<float> reg(A * H, 0.0f);
+        std::vector<float> ssum(A * H, 0.0f);
+        DiscountedCfrTrainable t_dcfr(A, H, reg.data(), ssum.data());
+
+        float strat[A * H];
+        t_dcfr.compute_current_strategy_soa_f(strat, false);
+        float child_utils[A * H] = {
+            6.0f, 3.0f,
+            3.0f, 3.0f,
+            0.0f, 3.0f
+        };
+        float actor_reach[H] = {1.0f, 1.0f};
+        float node_util[H] = {3.0f, 3.0f};
+        t_dcfr.accumulate_and_update_soa_f(
+            strat, actor_reach, 2.0f, child_utils, node_util, 1, 1, 0b111);
+
+        EXPECT_NEAR(reg[0 * H + 0], 3.0f, 1e-6f);
+        EXPECT_NEAR(reg[2 * H + 0], -3.0f, 1e-6f);
+    }
+
+    // PCFR+ prediction uses regret + last_regret and stores last_regret
+    {
+        std::vector<float> reg(A * H, 0.0f);
+        std::vector<float> ssum(A * H, 0.0f);
+        std::vector<float> lreg(A * H, 0.0f);
+        DiscountedCfrTrainable t_pcfr(A, H, reg.data(), ssum.data(), lreg.data());
+
+        float strat[A * H];
+        t_pcfr.compute_current_strategy_soa_f(strat, true);
+        float child_utils[A * H] = {
+            6.0f, 0.0f,
+            3.0f, 0.0f,
+            0.0f, 0.0f
+        };
+        float actor_reach[H] = {1.0f, 0.0f};
+        float node_util[H] = {3.0f, 0.0f};
+        t_pcfr.accumulate_and_update_soa_f(
+            strat, actor_reach, 1.0f, child_utils, node_util, 1, 2, 0b111);
+
+        // Iter 1 inst regret on hand 0: [+3, 0, -3], clamped reg = [3, 0, 0], lreg = [3, 0, -3]
+        EXPECT_NEAR(reg[0 * H + 0], 3.0f, 1e-6f);
+        EXPECT_NEAR(reg[2 * H + 0], 0.0f, 1e-6f);
+        EXPECT_NEAR(lreg[0 * H + 0], 3.0f, 1e-6f);
+        EXPECT_NEAR(lreg[2 * H + 0], -3.0f, 1e-6f);
+
+        // Next predicted regret = reg + lreg = [6, 0, -3] -> strategy [1, 0, 0]
+        t_pcfr.compute_current_strategy_soa_f(strat, true);
+        EXPECT_NEAR(strat[0 * H + 0], 1.0f, 1e-6f);
+        EXPECT_NEAR(strat[1 * H + 0], 0.0f, 1e-6f);
+        EXPECT_NEAR(strat[2 * H + 0], 0.0f, 1e-6f);
+    }
+}
+
 } // namespace solver
 } // namespace poker_solver

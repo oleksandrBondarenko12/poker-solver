@@ -63,6 +63,23 @@ public:
   static std::string GameRoundToString(GameRound game_round) { return game_round_to_string(game_round); }
 };
 
+inline uint64_t encode_next_board_mask(uint64_t current_board_mask,
+                                       GameRound round_after_chance,
+                                       int card_int) {
+  uint64_t outcome_board_mask = 1ULL << card_int;
+  uint64_t base_cards = current_board_mask & 0x000FFFFFFFFFFFFFULL;
+  if (round_after_chance == GameRound::kTurn) {
+    return base_cards | outcome_board_mask |
+           (static_cast<uint64_t>(card_int + 1) << 52);
+  }
+  if (round_after_chance == GameRound::kRiver) {
+    uint64_t turn_card_bits = current_board_mask & (0x3FULL << 52);
+    return base_cards | outcome_board_mask | turn_card_bits |
+           (static_cast<uint64_t>(card_int + 1) << 58);
+  }
+  return current_board_mask | outcome_board_mask;
+}
+
 } // namespace core
 } // namespace poker_solver
 

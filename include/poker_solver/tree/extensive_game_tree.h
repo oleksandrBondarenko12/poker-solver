@@ -5,6 +5,7 @@
 #include "poker_solver/tree/poker_action_edge.h"
 #include "poker_solver/tree/game_tree_node_types.h"
 #include "poker_solver/tree/scenario_game_rule.h"
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -19,6 +20,9 @@ class Trainable;
 }
 namespace ranges {
 class PrivateHandManager;
+}
+namespace tree {
+struct TrainableArena;
 }
 }
 
@@ -71,6 +75,69 @@ class GameTree {
   solver::Trainable* get_trainable(uint32_t action_idx, uint64_t canonical_board_mask, size_t num_actions, size_t num_hands);
   std::shared_ptr<solver::Trainable> get_trainable_shared(uint32_t action_idx, uint64_t canonical_board_mask, size_t num_actions, size_t num_hands);
   void set_trainable(uint32_t action_idx, uint64_t canonical_board_mask, std::shared_ptr<solver::Trainable> trainable);
+  void preallocate_flat_trainables(uint64_t initial_board_mask,
+                                   const ranges::PrivateHandManager& phm,
+                                   bool allocate_last_regret = false);
+
+  inline int compute_flat_slot(uint32_t action_idx, uint64_t board_mask) const {
+    if (__builtin_expect(action_idx >= fast_slots_.size(), 0)) {
+      return -1;
+    }
+    const size_t num_slots = fast_slots_[action_idx].size();
+    if (num_slots == 1) {
+      return ((board_mask & 0x000FFFFFFFFFFFFFULL) == flat_initial_board_mask_) ? 0 : -1;
+    }
+    if (num_slots == 52) {
+      if (flat_initial_board_cards_ == 3) {
+        uint64_t tc_code = (board_mask >> 52) & 0x3FULL;
+        uint64_t rc_code = (board_mask >> 58) & 0x3FULL;
+        if (tc_code >= 1 && tc_code <= 52 && rc_code == 0) {
+          int tc = static_cast<int>(tc_code - 1);
+          if ((board_mask & 0x000FFFFFFFFFFFFFULL) ==
+              (flat_initial_board_mask_ | (1ULL << tc))) {
+            return tc;
+          }
+        }
+      } else if (flat_initial_board_cards_ == 4) {
+        uint64_t rc_code = (board_mask >> 58) & 0x3FULL;
+        if (rc_code >= 1 && rc_code <= 52) {
+          int rc = static_cast<int>(rc_code - 1);
+          if ((board_mask & 0x000FFFFFFFFFFFFFULL) ==
+              (flat_initial_board_mask_ | (1ULL << rc))) {
+            return rc;
+          }
+        }
+      }
+      return -1;
+    }
+    if (num_slots == 52 * 52 && flat_initial_board_cards_ == 3) {
+      uint64_t tc_code = (board_mask >> 52) & 0x3FULL;
+      uint64_t rc_code = (board_mask >> 58) & 0x3FULL;
+      if (tc_code >= 1 && tc_code <= 52 && rc_code >= 1 && rc_code <= 52) {
+        int tc = static_cast<int>(tc_code - 1);
+        int rc = static_cast<int>(rc_code - 1);
+        if (tc != rc &&
+            (board_mask & 0x000FFFFFFFFFFFFFULL) ==
+                (flat_initial_board_mask_ | (1ULL << tc) | (1ULL << rc))) {
+          return tc * 52 + rc;
+        }
+      }
+      return -1;
+    }
+    return -1;
+  }
+
+  inline solver::Trainable* get_trainable_fast(uint32_t action_idx, uint64_t board_mask,
+                                               size_t num_actions, size_t num_hands) {
+    int slot = compute_flat_slot(action_idx, board_mask);
+    if (__builtin_expect(slot >= 0, 1)) {
+      solver::Trainable* t = fast_slots_[action_idx][static_cast<size_t>(slot)];
+      if (__builtin_expect(t != nullptr, 1)) {
+        return t;
+      }
+    }
+    return get_trainable(action_idx, board_mask, num_actions, num_hands);
+  }
 
   inline size_t GetNumActionNodes() const { return get_num_action_nodes(); }
   inline uint8_t GetActionPlayer(uint32_t idx) const { return get_action_player(idx); }
@@ -130,6 +197,7 @@ class GameTree {
   core::NodeRef create_terminal_node(double pot, const std::vector<double>& payoffs);
   core::NodeRef create_showdown_node(core::GameRound round, double pot, const std::vector<double>& payoffs);
   void build_action_node(uint32_t node_idx, const std::vector<core::GameAction>& actions, const std::vector<core::NodeRef>& children);
+  void set_chance_child(uint32_t chance_idx, core::NodeRef child) { chance_children_[chance_idx] = child; }
   void set_root(core::NodeRef root) { root_ = root; }
 
   core::NodeRef CreateActionNode(uint8_t player, core::GameRound round, double pot) { return create_action_node(player, round, pot); }
@@ -137,6 +205,7 @@ class GameTree {
   core::NodeRef CreateTerminalNode(double pot, const std::vector<double>& payoffs) { return create_terminal_node(pot, payoffs); }
   core::NodeRef CreateShowdownNode(core::GameRound round, double pot, const std::vector<double>& payoffs) { return create_showdown_node(round, pot, payoffs); }
   void BuildActionNode(uint32_t node_idx, const std::vector<core::GameAction>& actions, const std::vector<core::NodeRef>& children) { build_action_node(node_idx, actions, children); }
+  void SetChanceChild(uint32_t chance_idx, core::NodeRef child) { set_chance_child(chance_idx, child); }
   void SetRoot(core::NodeRef root) { set_root(root); }
 
  private:
@@ -171,6 +240,12 @@ class GameTree {
   mutable std::mutex trainables_mutex_;
   mutable std::vector<std::unique_ptr<std::shared_mutex>> action_mutexes_;
   std::vector<std::unordered_map<uint64_t, std::shared_ptr<solver::Trainable>>> action_trainables_;
+  std::shared_ptr<TrainableArena> trainable_arena_;
+  std::vector<std::vector<solver::Trainable*>> fast_slots_;
+  int flat_initial_board_cards_ = -1;
+  uint64_t flat_initial_board_mask_ = 0;
+  std::array<size_t, 2> flat_hand_counts_{0, 0};
+  bool flat_has_last_regret_ = false;
 
   alignas(64) std::vector<core::GameRound> chance_rounds_;
   alignas(64) std::vector<double> chance_pots_;

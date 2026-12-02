@@ -203,9 +203,5 @@ std::vector<Card> Card::uint64_to_cards(uint64_t board_mask) {
     return cards;
 }
 
-bool Card::do_boards_overlap(uint64_t board_mask1, uint64_t board_mask2) {
-    return ((board_mask1 & board_mask2 & 0x000FFFFFFFFFFFFFULL) != 0);
-}
-
 } // namespace core
 } // namespace poker_solver

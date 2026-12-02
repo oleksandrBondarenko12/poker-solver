@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <unordered_map>
 #include <optional>
+#include <stdexcept>
+#include <string>
 
 namespace poker_solver {
 namespace ranges {
@@ -23,7 +25,19 @@ class PrivateHandManager {
   size_t get_num_players() const { return num_players_; }
   size_t GetNumPlayers() const { return get_num_players(); }
 
-  const std::vector<core::PrivateHand>& get_player_range(size_t player_index) const;
+  size_t num_hands(size_t p) const { return player_ranges_[p].size(); }
+  const int* same_hand_opp_indices(size_t p) const { return same_hand_opp_idx_[p].data(); }
+  const uint8_t* hand_card1(size_t p) const { return hand_card1_[p].data(); }
+  const uint8_t* hand_card2(size_t p) const { return hand_card2_[p].data(); }
+  const uint64_t* hand_masks(size_t p) const { return hand_masks_[p].data(); }
+
+  const std::vector<core::PrivateHand>& get_player_range(size_t player_index) const {
+    if (__builtin_expect(player_index >= num_players_, 0)) {
+      throw std::out_of_range("Invalid player index in get_player_range: " +
+                              std::to_string(player_index));
+    }
+    return player_ranges_[player_index];
+  }
   const std::vector<core::PrivateHand>& GetPlayerRange(size_t player_index) const {
     return get_player_range(player_index);
   }
@@ -56,6 +70,15 @@ class PrivateHandManager {
     return is_suit_pair_symmetric(suit1, suit2);
   }
 
+  bool is_all_suits_symmetric() const {
+    return suit_pair_symmetric_[0][1] && suit_pair_symmetric_[0][2] &&
+           suit_pair_symmetric_[0][3] && suit_pair_symmetric_[1][2] &&
+           suit_pair_symmetric_[1][3] && suit_pair_symmetric_[2][3];
+  }
+  bool IsAllSuitsSymmetric() const {
+    return is_all_suits_symmetric();
+  }
+
   const std::vector<int>& get_suit_swap_indices(size_t player_index, int suit1, int suit2) const {
     return suit_swap_indices_[player_index][suit1][suit2];
   }
@@ -86,6 +109,10 @@ class PrivateHandManager {
   double valid_deal_mass_ = 1.0;
   std::array<std::array<bool, 4>, 4> suit_pair_symmetric_{};
   std::vector<std::array<std::array<std::vector<int>, 4>, 4>> suit_swap_indices_;
+  std::array<std::vector<int>, 2> same_hand_opp_idx_;
+  std::array<std::vector<uint8_t>, 2> hand_card1_;
+  std::array<std::vector<uint8_t>, 2> hand_card2_;
+  std::array<std::vector<uint64_t>, 2> hand_masks_;
 };
 
 using RangeDistributionManager = PrivateHandManager;

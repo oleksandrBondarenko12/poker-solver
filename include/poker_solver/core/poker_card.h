@@ -53,7 +53,9 @@ class Card {
   static uint64_t card_to_uint64(const Card& card);
   static std::vector<int> uint64_to_card_ints(uint64_t board_mask);
   static std::vector<Card> uint64_to_cards(uint64_t board_mask);
-  static bool do_boards_overlap(uint64_t board_mask1, uint64_t board_mask2);
+  static constexpr bool do_boards_overlap(uint64_t board_mask1, uint64_t board_mask2) {
+    return ((board_mask1 & board_mask2 & 0x000FFFFFFFFFFFFFULL) != 0);
+  }
 
   static uint64_t CardIntsToUint64(const std::vector<int>& card_ints) { return card_ints_to_uint64(card_ints); }
   static uint64_t CardsToUint64(const std::vector<Card>& cards) { return cards_to_uint64(cards); }
@@ -61,7 +63,7 @@ class Card {
   static uint64_t CardToUint64(const Card& card) { return card_to_uint64(card); }
   static std::vector<int> Uint64ToCardInts(uint64_t board_mask) { return uint64_to_card_ints(board_mask); }
   static std::vector<Card> Uint64ToCards(uint64_t board_mask) { return uint64_to_cards(board_mask); }
-  static bool DoBoardsOverlap(uint64_t board_mask1, uint64_t board_mask2) { return do_boards_overlap(board_mask1, board_mask2); }
+  static constexpr bool DoBoardsOverlap(uint64_t board_mask1, uint64_t board_mask2) { return do_boards_overlap(board_mask1, board_mask2); }
 
   // --- Static Rank/Suit Helpers ---
   static char suit_index_to_char(int suit_index);

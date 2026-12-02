@@ -6,11 +6,14 @@
 #include "poker_solver/solver/information_set_strategy.h"
 #include "poker_solver/evaluator/table_hand_evaluator.h"
 #include "poker_solver/ranges/range_distribution_manager.h"
+#include "poker_solver/ranges/range_syntax_parser.h"
 #include "poker_solver/ranges/river_evaluation_cache.h"
 #include "poker_solver/tree/extensive_game_tree.h"
 #include "poker_solver/core/card_deck.h"
 #include "poker_solver/core/canonical_flop_isomorphism.h"
 #include "poker_solver/kuhn/kuhn_game_setup.h"
+#include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <fstream>    // For load_json_file AND std::ofstream
 #include <iostream>   // For std::cout
@@ -896,4 +899,540 @@ TEST_F(CfrPlusSolverIntegrationTest, KuhnPokerAnalyticalEquilibriumTest) {
     EXPECT_NEAR(s_p0_bet[0 * 2 + 1], 0.0, 2e-3);             // P0 J folds 100% vs Bet
     EXPECT_NEAR(s_p0_bet[1 * 2 + 1], alpha + 1.0 / 3.0, 5e-3); // P0 Q calls alpha + 1/3 vs Bet
     EXPECT_NEAR(s_p0_bet[2 * 2 + 1], 1.0, 2e-3);             // P0 K calls 100% vs Bet
+}
+
+namespace {
+class ScopedEnvVar {
+public:
+    ScopedEnvVar(const char* name, const char* value) : name_(name) {
+        const char* prev = std::getenv(name);
+        if (prev != nullptr) {
+            had_prev_ = true;
+            prev_val_ = prev;
+        }
+        if (value != nullptr) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+    ~ScopedEnvVar() {
+        if (had_prev_) {
+            setenv(name_.c_str(), prev_val_.c_str(), 1);
+        } else {
+            unsetenv(name_.c_str());
+        }
+    }
+private:
+    std::string name_;
+    bool had_prev_ = false;
+    std::string prev_val_;
+};
+} // namespace
+
+TEST_F(CfrPlusSolverIntegrationTest, PreflopAsymmetricRangesExactnessTest) {
+    namespace config = poker_solver::config;
+    config::GameTreeBuildingSettings build_settings{
+        config::StreetSetting({}, {}, {}, false), config::StreetSetting({}, {}, {}, false),
+        config::StreetSetting({}, {}, {}, false), config::StreetSetting({}, {}, {}, false),
+        config::StreetSetting({}, {}, {}, false), config::StreetSetting({}, {}, {}, false)};
+    config::Rule rule(deck_, 1.0, 1.0, core::GameRound::kPreflop, {}, 1, 1.0, 2.0, 10.0, build_settings, 0.67);
+
+    // Case A: Exact analytical integration on suit-asymmetric ranges
+    for (const auto& [ip_str, oop_str] : std::vector<std::pair<std::string, std::string>>{
+             {"AsKs", "7c6c"},
+             {"AsKs:1.0,AcKc:0.25", "7c6c:1.0,7d6d:0.5"}}) {
+        auto tree = std::make_shared<tree::GameTree>(deck_);
+        auto flop_chance = tree->CreateChanceNode(core::GameRound::kFlop, 2.0, {});
+        auto term = tree->CreateTerminalNode(2.0, {1.0, -1.0});
+        tree->SetChanceChild(flop_chance.index, term);
+        tree->SetRoot(flop_chance);
+        tree->CalculateTreeMetadata();
+
+        auto range_ip = ranges::PrivateRangeConverter::StringToPrivateHands(ip_str, {});
+        auto range_oop = ranges::PrivateRangeConverter::StringToPrivateHands(oop_str, {});
+        auto phm = std::make_shared<ranges::PrivateHandManager>(
+            std::vector<std::vector<core::PrivateHand>>{range_ip, range_oop}, 0ULL);
+        ASSERT_FALSE(phm->IsAllSuitsSymmetric());
+        auto rrm = std::make_shared<ranges::RiverRangeManager>(evaluator_);
+
+        solver::CfrPlusSolver::Config cfg;
+        cfg.iteration_limit = 0;
+        cfg.num_threads = 4;
+        solver::CfrPlusSolver solver(tree, phm, rrm, rule, cfg);
+
+        auto evs = solver.ComputeEV();
+        EXPECT_NEAR(evs[0], 1.0, 1e-12);
+        EXPECT_NEAR(evs[1], -1.0, 1e-12);
+
+        std::vector<std::vector<double>> initial_reach = {
+            phm->GetInitialReachProbs(0), phm->GetInitialReachProbs(1)};
+        solver::BestResponseCalculator br_calc(tree, phm, rrm, 0ULL);
+        auto br = br_calc.ComputeExploitabilityDetailed(initial_reach, 2.0);
+        EXPECT_NEAR(br.player_br_evs[0], 1.0, 1e-12);
+        EXPECT_NEAR(br.player_br_evs[1], -1.0, 1e-12);
+        EXPECT_NEAR(br.exploitability_percent, 0.0, 1e-12);
+    }
+
+    auto build_preflop_to_flop_matrix_tree = [&]() {
+        auto tree = std::make_shared<tree::GameTree>(deck_);
+        auto flop_chance = tree->CreateChanceNode(core::GameRound::kFlop, 2.0, {});
+        auto p1_node = tree->CreateActionNode(1, core::GameRound::kFlop, 2.0);
+        auto p0_a0 = tree->CreateActionNode(0, core::GameRound::kFlop, 2.0);
+        auto p0_a1 = tree->CreateActionNode(0, core::GameRound::kFlop, 2.0);
+
+        auto t00 = tree->CreateTerminalNode(2.0, {1.0, -1.0});
+        auto t01 = tree->CreateTerminalNode(2.0, {-2.0, 2.0});
+        auto t10 = tree->CreateTerminalNode(2.0, {-3.0, 3.0});
+        auto t11 = tree->CreateTerminalNode(2.0, {1.0, -1.0});
+
+        tree->BuildActionNode(
+            p0_a0.index,
+            {core::GameAction(core::PokerAction::kCheck), core::GameAction(core::PokerAction::kBet, 1.0)},
+            {t00, t01});
+        tree->BuildActionNode(
+            p0_a1.index,
+            {core::GameAction(core::PokerAction::kCheck), core::GameAction(core::PokerAction::kBet, 1.0)},
+            {t10, t11});
+        tree->BuildActionNode(
+            p1_node.index,
+            {core::GameAction(core::PokerAction::kCheck), core::GameAction(core::PokerAction::kBet, 1.0)},
+            {p0_a0, p0_a1});
+        tree->SetChanceChild(flop_chance.index, p1_node);
+
+        auto root = tree->CreateActionNode(0, core::GameRound::kPreflop, 2.0);
+        auto fold_term = tree->CreateTerminalNode(2.0, {-1.0, 1.0});
+        tree->BuildActionNode(
+            root.index,
+            {core::GameAction(core::PokerAction::kFold), core::GameAction(core::PokerAction::kCall)},
+            {fold_term, flop_chance});
+        tree->SetRoot(root);
+        tree->CalculateTreeMetadata();
+        return tree;
+    };
+
+    // Case B: Asymmetric preflop-to-flop CFR+ solve
+    {
+        auto tree = build_preflop_to_flop_matrix_tree();
+        auto range_ip = ranges::PrivateRangeConverter::StringToPrivateHands("AsKs:1.0,QhJd:0.5", {});
+        auto range_oop = ranges::PrivateRangeConverter::StringToPrivateHands("7c6c:1.0,8d9d:0.25", {});
+        auto phm = std::make_shared<ranges::PrivateHandManager>(
+            std::vector<std::vector<core::PrivateHand>>{range_ip, range_oop}, 0ULL);
+        ASSERT_FALSE(phm->IsAllSuitsSymmetric());
+        auto rrm = std::make_shared<ranges::RiverRangeManager>(evaluator_);
+
+        solver::CfrPlusSolver::Config cfg;
+        cfg.iteration_limit = 200;
+        cfg.num_threads = 4;
+        solver::CfrPlusSolver solver(tree, phm, rrm, rule, cfg);
+        ASSERT_NO_THROW(solver.Train());
+
+        auto evs = solver.ComputeEV();
+        EXPECT_NEAR(evs[0] + evs[1], 0.0, 1e-10);
+
+        double exp_pct = solver.ComputeExploitability();
+        EXPECT_LT(exp_pct, 0.05);
+    }
+
+    // Case C: Symmetric canonical vs NO_FLOP_ISO=1 exact equivalence
+    {
+        auto range_ip = ranges::PrivateRangeConverter::StringToPrivateHands("AKs", {});
+        auto range_oop = ranges::PrivateRangeConverter::StringToPrivateHands("76s", {});
+        auto phm = std::make_shared<ranges::PrivateHandManager>(
+            std::vector<std::vector<core::PrivateHand>>{range_ip, range_oop}, 0ULL);
+        ASSERT_TRUE(phm->IsAllSuitsSymmetric());
+        auto rrm = std::make_shared<ranges::RiverRangeManager>(evaluator_);
+
+        solver::CfrPlusSolver::Config cfg;
+        cfg.iteration_limit = 20;
+        cfg.num_threads = 4;
+
+        std::vector<double> evs_iso;
+        double exp_iso = 0.0;
+        {
+            ScopedEnvVar env_guard("NO_FLOP_ISO", nullptr);
+            auto tree_iso = build_preflop_to_flop_matrix_tree();
+            solver::CfrPlusSolver solver_iso(tree_iso, phm, rrm, rule, cfg);
+            ASSERT_NO_THROW(solver_iso.Train());
+            evs_iso = solver_iso.ComputeEV();
+            exp_iso = solver_iso.ComputeExploitability();
+        }
+
+        std::vector<double> evs_raw;
+        double exp_raw = 0.0;
+        {
+            ScopedEnvVar env_guard("NO_FLOP_ISO", "1");
+            auto tree_raw = build_preflop_to_flop_matrix_tree();
+            solver::CfrPlusSolver solver_raw(tree_raw, phm, rrm, rule, cfg);
+            ASSERT_NO_THROW(solver_raw.Train());
+            evs_raw = solver_raw.ComputeEV();
+            exp_raw = solver_raw.ComputeExploitability();
+        }
+
+        EXPECT_NEAR(evs_iso[0], evs_raw[0], 1e-10);
+        EXPECT_NEAR(evs_iso[1], evs_raw[1], 1e-10);
+        EXPECT_NEAR(exp_iso, exp_raw, 1e-10);
+    }
+}
+
+TEST_F(CfrPlusSolverIntegrationTest, SmallReachConditionalEvPrecisionTest) {
+    namespace config = poker_solver::config;
+
+    // 1. Small positive opponent reach (< 1e-12) preserves exact conditional EV
+    {
+        std::string scenario_file = "test_data/simple_river_scenario.json";
+        auto solver = LoadAndSetupSolverForScenario(scenario_file);
+        ASSERT_NE(solver, nullptr);
+        ASSERT_NE(current_scenario_, nullptr);
+
+        auto game_tree = solver->GetGameTree();
+        auto phm = solver->GetPrivateHandManager();
+        uint64_t board_mask = solver->GetInitialBoardMask();
+
+        core::NodeRef root = game_tree->GetRoot();
+        ASSERT_EQ(root.type, core::GameTreeNodeType::kAction);
+        ASSERT_EQ(game_tree->GetActionPlayer(root.index), 1);
+        auto root_edges = game_tree->GetActionEdges(root.index);
+
+        int check_idx = -1;
+        int bet_idx = -1;
+        for (size_t a = 0; a < root_edges.size(); ++a) {
+            if (root_edges[a].action.GetAction() == core::PokerAction::kCheck) check_idx = static_cast<int>(a);
+            if (root_edges[a].action.GetAction() == core::PokerAction::kBet) bet_idx = static_cast<int>(a);
+        }
+        ASSERT_GE(check_idx, 0);
+        ASSERT_GE(bet_idx, 0);
+
+        size_t oop_hands = phm->GetPlayerRange(1).size();
+        std::vector<double> tiny_bet_strat(oop_hands * root_edges.size(), 0.0);
+        constexpr double kTinyBetProb = 1e-14;
+        for (size_t h = 0; h < oop_hands; ++h) {
+            tiny_bet_strat[h * root_edges.size() + check_idx] = 1.0 - kTinyBetProb;
+            tiny_bet_strat[h * root_edges.size() + bet_idx] = kTinyBetProb;
+        }
+        auto fixed_root = std::make_shared<FixedStrategyTrainable>(root_edges.size(), oop_hands, tiny_bet_strat);
+        game_tree->SetTrainable(root.index, board_mask, fixed_root);
+
+        core::NodeRef facing_bet = root_edges[bet_idx].child;
+        ASSERT_EQ(facing_bet.type, core::GameTreeNodeType::kAction);
+        ASSERT_EQ(game_tree->GetActionPlayer(facing_bet.index), 0);
+        auto ip_edges = game_tree->GetActionEdges(facing_bet.index);
+        int fold_idx = -1;
+        for (size_t a = 0; a < ip_edges.size(); ++a) {
+            if (ip_edges[a].action.GetAction() == core::PokerAction::kFold) fold_idx = static_cast<int>(a);
+        }
+        ASSERT_GE(fold_idx, 0);
+
+        solver->ComputeEV();
+
+        size_t ip_hands = phm->GetPlayerRange(0).size();
+        auto facing_bet_trainable = game_tree->GetTrainable(facing_bet.index, board_mask, ip_edges.size(), ip_hands);
+        json dumped_evs = facing_bet_trainable->DumpEvs();
+        ASSERT_TRUE(dumped_evs.contains("evs"));
+        const auto& evs_matrix = dumped_evs["evs"];
+        ASSERT_EQ(evs_matrix.size(), ip_hands);
+        for (size_t h = 0; h < ip_hands; ++h) {
+            double fold_ev = evs_matrix[h][fold_idx].get<double>();
+            EXPECT_NEAR(fold_ev, -15.0, 1e-6);
+        }
+    }
+
+    // 2. Zero compatible opponent reach (all opponent combos blocked) produces finite 0.0
+    {
+        std::vector<int> board = {
+            core::Card::StringToInt("Ts").value(),
+            core::Card::StringToInt("Jh").value(),
+            core::Card::StringToInt("2h").value(),
+            core::Card::StringToInt("4c").value(),
+            core::Card::StringToInt("5d").value()
+        };
+        uint64_t board_mask = core::Card::CardIntsToUint64(board);
+        auto range_ip = ranges::PrivateRangeConverter::StringToPrivateHands("AsKd,KcQd", board);
+        auto range_oop = ranges::PrivateRangeConverter::StringToPrivateHands("AsAh:0.3,AsAc:0.7", board);
+        auto phm = std::make_shared<ranges::PrivateHandManager>(
+            std::vector<std::vector<core::PrivateHand>>{range_ip, range_oop}, board_mask);
+        auto rrm = std::make_shared<ranges::RiverRangeManager>(evaluator_);
+
+        config::GameTreeBuildingSettings build_settings{
+            config::StreetSetting({}, {}, {}, false), config::StreetSetting({}, {}, {}, false),
+            config::StreetSetting({}, {}, {}, false), config::StreetSetting({}, {}, {}, false),
+            config::StreetSetting({50}, {}, {}, false), config::StreetSetting({50}, {}, {}, false)};
+        config::Rule rule(deck_, 15.0, 15.0, core::GameRound::kRiver, board, 1, 1.0, 2.0, 100.0, build_settings, 0.67);
+        auto tree = std::make_shared<tree::GameTree>(rule);
+        solver::CfrPlusSolver::Config cfg;
+        cfg.iteration_limit = 0;
+        cfg.num_threads = 1;
+        solver::CfrPlusSolver zero_compat_solver(tree, phm, rrm, rule, cfg);
+
+        zero_compat_solver.ComputeEV();
+
+        core::NodeRef root = tree->GetRoot();
+        auto root_edges = tree->GetActionEdges(root.index);
+        core::NodeRef ip_after_check = core::kNullNode;
+        for (const auto& e : root_edges) {
+            if (e.action.GetAction() == core::PokerAction::kCheck) ip_after_check = e.child;
+        }
+        ASSERT_NE(ip_after_check.index, core::kNullNode.index);
+        auto ip_edges = tree->GetActionEdges(ip_after_check.index);
+        int check_idx = -1;
+        for (size_t a = 0; a < ip_edges.size(); ++a) {
+            if (ip_edges[a].action.GetAction() == core::PokerAction::kCheck) check_idx = static_cast<int>(a);
+        }
+        ASSERT_GE(check_idx, 0);
+
+        auto ip_trainable = tree->GetTrainable(ip_after_check.index, board_mask, ip_edges.size(), range_ip.size());
+        json dumped = ip_trainable->DumpEvs();
+        ASSERT_TRUE(dumped.contains("evs"));
+        for (size_t h = 0; h < range_ip.size(); ++h) {
+            for (size_t a = 0; a < ip_edges.size(); ++a) {
+                double val = dumped["evs"][h][a].get<double>();
+                EXPECT_TRUE(std::isfinite(val));
+            }
+        }
+        for (size_t a = 0; a < ip_edges.size(); ++a) {
+            EXPECT_DOUBLE_EQ(dumped["evs"][0][a].get<double>(), 0.0);
+        }
+        EXPECT_NEAR(dumped["evs"][1][check_idx].get<double>(), -15.0, 1e-9);
+    }
+}
+
+TEST_F(CfrPlusSolverIntegrationTest, KuhnPokerPcfrPlusEquilibriumTest) {
+    namespace kuhn = poker_solver::kuhn;
+    namespace config = poker_solver::config;
+
+    auto game_tree = kuhn::build_kuhn_game_tree();
+    auto range_p0 = kuhn::get_kuhn_initial_range(50);
+    auto range_p1 = kuhn::get_kuhn_initial_range(51);
+
+    std::vector<int> dummy_board = {10, 11, 12, 13, 14};
+    uint64_t board_mask = core::Card::CardIntsToUint64(dummy_board);
+
+    auto phm = std::make_shared<ranges::PrivateHandManager>(
+        std::vector<std::vector<core::PrivateHand>>{range_p0, range_p1}, board_mask);
+    auto kuhn_eval = std::make_shared<kuhn::KuhnHandEvaluator>();
+    auto rrm = std::make_shared<ranges::RiverRangeManager>(kuhn_eval);
+
+    config::GameTreeBuildingSettings build_settings{
+        config::StreetSetting({}, {}, {}, false), config::StreetSetting({}, {}, {}, false),
+        config::StreetSetting({}, {}, {}, false), config::StreetSetting({}, {}, {}, false),
+        config::StreetSetting({}, {}, {}, false), config::StreetSetting({}, {}, {}, false)};
+    config::Rule rule(deck_, 1.0, 1.0, core::GameRound::kRiver, dummy_board, 2.0, 1.0, 1.0, 0.67, build_settings, 1);
+
+    solver::CfrPlusSolver::Config cfg;
+    cfg.iteration_limit = 5000;
+    cfg.num_threads = 1;
+    cfg.algorithm = solver::SolverAlgorithm::kPcfrPlus;
+
+    solver::CfrPlusSolver kuhn_solver(game_tree, phm, rrm, rule, cfg);
+    ASSERT_NO_THROW(kuhn_solver.Train());
+
+    auto evs = kuhn_solver.ComputeEV();
+    constexpr double kExpectedP0Ev = -1.0 / 18.0;
+    constexpr double kExpectedP1Ev = +1.0 / 18.0;
+
+    EXPECT_NEAR(evs[0], kExpectedP0Ev, 1e-4);
+    EXPECT_NEAR(evs[1], kExpectedP1Ev, 1e-4);
+    EXPECT_NEAR(evs[0] + evs[1], 0.0, 1e-12);
+
+    std::vector<std::vector<double>> initial_reach = {
+        phm->GetInitialReachProbs(0), phm->GetInitialReachProbs(1)};
+    solver::BestResponseCalculator br_calc(game_tree, phm, rrm, board_mask);
+    auto br_res = br_calc.ComputeExploitabilityDetailed(initial_reach, 2.0);
+    std::cout << "[KUHN PCFR+] EV=" << evs[0] << "/" << evs[1]
+              << ", Exploitability=" << std::fixed << std::setprecision(6)
+              << br_res.exploitability_percent << "%" << std::endl;
+    EXPECT_LT(br_res.exploitability_percent, 0.01);
+
+    core::NodeRef root = game_tree->GetRoot();
+    auto root_edges = game_tree->GetActionEdges(root.index);
+    core::NodeRef p1_facing_chk = root_edges[0].child;
+    core::NodeRef p1_facing_bet = root_edges[1].child;
+    core::NodeRef p0_facing_bet = game_tree->GetActionEdges(p1_facing_chk.index)[1].child;
+
+    const auto& s_root = game_tree->GetTrainable(root.index, board_mask, 2, 3)->GetAverageStrategy();
+    const auto& s_p1_chk = game_tree->GetTrainable(p1_facing_chk.index, board_mask, 2, 3)->GetAverageStrategy();
+    const auto& s_p1_bet = game_tree->GetTrainable(p1_facing_bet.index, board_mask, 2, 3)->GetAverageStrategy();
+    const auto& s_p0_bet = game_tree->GetTrainable(p0_facing_bet.index, board_mask, 2, 3)->GetAverageStrategy();
+
+    double alpha = s_root[0 * 2 + 1];
+    EXPECT_NEAR(s_p1_chk[0 * 2 + 1], 1.0 / 3.0, 2e-3);
+    EXPECT_NEAR(s_p1_chk[1 * 2 + 1], 0.0, 2e-3);
+    EXPECT_NEAR(s_p1_chk[2 * 2 + 1], 1.0, 2e-3);
+    EXPECT_NEAR(s_p1_bet[0 * 2 + 1], 0.0, 2e-3);
+    EXPECT_NEAR(s_p1_bet[1 * 2 + 1], 1.0 / 3.0, 2e-3);
+    EXPECT_NEAR(s_p1_bet[2 * 2 + 1], 1.0, 2e-3);
+    EXPECT_GE(alpha, -1e-3);
+    EXPECT_LE(alpha, 1.0 / 3.0 + 1e-3);
+    EXPECT_NEAR(s_root[1 * 2 + 1], 0.0, 2e-3);
+    EXPECT_NEAR(s_root[2 * 2 + 1], 3.0 * alpha, 5e-3);
+    EXPECT_NEAR(s_p0_bet[0 * 2 + 1], 0.0, 2e-3);
+    EXPECT_NEAR(s_p0_bet[1 * 2 + 1], alpha + 1.0 / 3.0, 5e-3);
+    EXPECT_NEAR(s_p0_bet[2 * 2 + 1], 1.0, 2e-3);
+}
+
+TEST_F(CfrPlusSolverIntegrationTest, KuhnPokerDcfrEquilibriumTest) {
+    namespace kuhn = poker_solver::kuhn;
+    namespace config = poker_solver::config;
+
+    auto game_tree = kuhn::build_kuhn_game_tree();
+    auto range_p0 = kuhn::get_kuhn_initial_range(50);
+    auto range_p1 = kuhn::get_kuhn_initial_range(51);
+
+    std::vector<int> dummy_board = {10, 11, 12, 13, 14};
+    uint64_t board_mask = core::Card::CardIntsToUint64(dummy_board);
+
+    auto phm = std::make_shared<ranges::PrivateHandManager>(
+        std::vector<std::vector<core::PrivateHand>>{range_p0, range_p1}, board_mask);
+    auto kuhn_eval = std::make_shared<kuhn::KuhnHandEvaluator>();
+    auto rrm = std::make_shared<ranges::RiverRangeManager>(kuhn_eval);
+
+    config::GameTreeBuildingSettings build_settings{
+        config::StreetSetting({}, {}, {}, false), config::StreetSetting({}, {}, {}, false),
+        config::StreetSetting({}, {}, {}, false), config::StreetSetting({}, {}, {}, false),
+        config::StreetSetting({}, {}, {}, false), config::StreetSetting({}, {}, {}, false)};
+    config::Rule rule(deck_, 1.0, 1.0, core::GameRound::kRiver, dummy_board, 2.0, 1.0, 1.0, 0.67, build_settings, 1);
+
+    solver::CfrPlusSolver::Config cfg;
+    cfg.iteration_limit = 5000;
+    cfg.num_threads = 1;
+    cfg.algorithm = solver::SolverAlgorithm::kDcfr;
+
+    solver::CfrPlusSolver kuhn_solver(game_tree, phm, rrm, rule, cfg);
+    ASSERT_NO_THROW(kuhn_solver.Train());
+
+    auto evs = kuhn_solver.ComputeEV();
+    constexpr double kExpectedP0Ev = -1.0 / 18.0;
+    constexpr double kExpectedP1Ev = +1.0 / 18.0;
+
+    EXPECT_NEAR(evs[0], kExpectedP0Ev, 1e-4);
+    EXPECT_NEAR(evs[1], kExpectedP1Ev, 1e-4);
+    EXPECT_NEAR(evs[0] + evs[1], 0.0, 1e-12);
+
+    std::vector<std::vector<double>> initial_reach = {
+        phm->GetInitialReachProbs(0), phm->GetInitialReachProbs(1)};
+    solver::BestResponseCalculator br_calc(game_tree, phm, rrm, board_mask);
+    auto br_res = br_calc.ComputeExploitabilityDetailed(initial_reach, 2.0);
+    std::cout << "[KUHN DCFR]  EV=" << evs[0] << "/" << evs[1]
+              << ", Exploitability=" << std::fixed << std::setprecision(6)
+              << br_res.exploitability_percent << "%" << std::endl;
+    EXPECT_LT(br_res.exploitability_percent, 0.01);
+
+    core::NodeRef root = game_tree->GetRoot();
+    auto root_edges = game_tree->GetActionEdges(root.index);
+    core::NodeRef p1_facing_chk = root_edges[0].child;
+    core::NodeRef p1_facing_bet = root_edges[1].child;
+    core::NodeRef p0_facing_bet = game_tree->GetActionEdges(p1_facing_chk.index)[1].child;
+
+    const auto& s_root = game_tree->GetTrainable(root.index, board_mask, 2, 3)->GetAverageStrategy();
+    const auto& s_p1_chk = game_tree->GetTrainable(p1_facing_chk.index, board_mask, 2, 3)->GetAverageStrategy();
+    const auto& s_p1_bet = game_tree->GetTrainable(p1_facing_bet.index, board_mask, 2, 3)->GetAverageStrategy();
+    const auto& s_p0_bet = game_tree->GetTrainable(p0_facing_bet.index, board_mask, 2, 3)->GetAverageStrategy();
+
+    double alpha = s_root[0 * 2 + 1];
+    EXPECT_NEAR(s_p1_chk[0 * 2 + 1], 1.0 / 3.0, 2e-3);
+    EXPECT_NEAR(s_p1_chk[1 * 2 + 1], 0.0, 2e-3);
+    EXPECT_NEAR(s_p1_chk[2 * 2 + 1], 1.0, 2e-3);
+    EXPECT_NEAR(s_p1_bet[0 * 2 + 1], 0.0, 2e-3);
+    EXPECT_NEAR(s_p1_bet[1 * 2 + 1], 1.0 / 3.0, 2e-3);
+    EXPECT_NEAR(s_p1_bet[2 * 2 + 1], 1.0, 2e-3);
+    EXPECT_GE(alpha, -1e-3);
+    EXPECT_LE(alpha, 1.0 / 3.0 + 1e-3);
+    EXPECT_NEAR(s_root[1 * 2 + 1], 0.0, 2e-3);
+    EXPECT_NEAR(s_root[2 * 2 + 1], 3.0 * alpha, 5e-3);
+    EXPECT_NEAR(s_p0_bet[0 * 2 + 1], 0.0, 2e-3);
+    EXPECT_NEAR(s_p0_bet[1 * 2 + 1], alpha + 1.0 / 3.0, 5e-3);
+    EXPECT_NEAR(s_p0_bet[2 * 2 + 1], 1.0, 2e-3);
+}
+
+TEST_F(CfrPlusSolverIntegrationTest, AlgorithmComparisonRiverTest) {
+    struct Variant {
+        const char* name;
+        solver::SolverAlgorithm alg;
+        bool rbp;
+    };
+    const std::vector<Variant> variants = {
+        {"CFR+",     solver::SolverAlgorithm::kCfrPlus,  false},
+        {"DCFR",     solver::SolverAlgorithm::kDcfr,     false},
+        {"DCFR+RBP", solver::SolverAlgorithm::kDcfr,     true},
+        {"PCFR+",    solver::SolverAlgorithm::kPcfrPlus, false},
+    };
+
+    TestScenario base_sc = load_test_scenario("test_data/simple_river_scenario.json", deck_);
+    uint64_t board_mask = core::Card::CardIntsToUint64(base_sc.initial_board_ints_for_phm);
+    double initial_pot = base_sc.game_rule.GetInitialPot();
+
+    for (const auto& v : variants) {
+        auto cfg = base_sc.solver_config;
+        cfg.algorithm = v.alg;
+        cfg.enable_rbp = v.rbp;
+
+        auto phm = std::make_shared<ranges::PrivateHandManager>(
+            std::vector<std::vector<core::PrivateHand>>{base_sc.range_ip, base_sc.range_oop},
+            board_mask);
+        auto rrm = std::make_shared<ranges::RiverRangeManager>(evaluator_);
+        auto game_tree = std::make_shared<tree::GameTree>(base_sc.game_rule);
+        solver::CfrPlusSolver solver(game_tree, phm, rrm, base_sc.game_rule, cfg);
+
+        auto t0 = std::chrono::high_resolution_clock::now();
+        ASSERT_NO_THROW(solver.Train());
+        auto t1 = std::chrono::high_resolution_clock::now();
+        long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+        auto evs = solver.ComputeEV();
+        double exp_pct = solver.ComputeExploitability();
+        std::cout << "[River " << v.name << "] time=" << ms << " ms"
+                  << " | EV=" << std::fixed << std::setprecision(6) << evs[0] << "/" << evs[1]
+                  << " | Sum=" << std::scientific << std::setprecision(2) << (evs[0] + evs[1])
+                  << " | Exploitability=" << std::scientific << std::setprecision(4) << exp_pct << "%"
+                  << std::endl;
+
+        EXPECT_NEAR(evs[0] + evs[1], 0.0, 1e-6) << v.name;
+        EXPECT_LT(exp_pct, 0.05) << v.name;
+    }
+}
+
+TEST_F(CfrPlusSolverIntegrationTest, AlgorithmComparisonFlopTest) {
+    struct Variant {
+        const char* name;
+        solver::SolverAlgorithm alg;
+        bool rbp;
+    };
+    const std::vector<Variant> variants = {
+        {"CFR+",     solver::SolverAlgorithm::kCfrPlus,  false},
+        {"DCFR",     solver::SolverAlgorithm::kDcfr,     false},
+        {"DCFR+RBP", solver::SolverAlgorithm::kDcfr,     true},
+        {"PCFR+",    solver::SolverAlgorithm::kPcfrPlus, false},
+    };
+
+    TestScenario base_sc = load_test_scenario("test_data/simple_flop_scenario.json", deck_);
+    uint64_t board_mask = core::Card::CardIntsToUint64(base_sc.initial_board_ints_for_phm);
+
+    for (const auto& v : variants) {
+        auto cfg = base_sc.solver_config;
+        cfg.algorithm = v.alg;
+        cfg.enable_rbp = v.rbp;
+
+        auto phm = std::make_shared<ranges::PrivateHandManager>(
+            std::vector<std::vector<core::PrivateHand>>{base_sc.range_ip, base_sc.range_oop},
+            board_mask);
+        auto rrm = std::make_shared<ranges::RiverRangeManager>(evaluator_);
+        auto game_tree = std::make_shared<tree::GameTree>(base_sc.game_rule);
+        solver::CfrPlusSolver solver(game_tree, phm, rrm, base_sc.game_rule, cfg);
+
+        auto t0 = std::chrono::high_resolution_clock::now();
+        ASSERT_NO_THROW(solver.Train());
+        auto t1 = std::chrono::high_resolution_clock::now();
+        long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+        auto evs = solver.ComputeEV();
+        double exp_pct = solver.ComputeExploitability();
+        std::cout << "[Flop  " << v.name << "] time=" << ms << " ms"
+                  << " | EV=" << std::fixed << std::setprecision(6) << evs[0] << "/" << evs[1]
+                  << " | Sum=" << std::scientific << std::setprecision(2) << (evs[0] + evs[1])
+                  << " | Exploitability=" << std::fixed << std::setprecision(4) << exp_pct << "%"
+                  << std::endl;
+
+        EXPECT_NEAR(evs[0] + evs[1], 0.0, 1e-4) << v.name;
+        EXPECT_LT(exp_pct, 1.0) << v.name;
+    }
 }
