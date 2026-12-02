@@ -1,20 +1,25 @@
 #include "board_card_dialog.h"
-#include <QVBoxLayout>
-#include <QHBoxLayout>
+
+#include <QFrame>
 #include <QGridLayout>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
+#include <QRandomGenerator>
 #include <QRegularExpression>
+#include <QStyle>
+#include <QVBoxLayout>
+#include <QVariant>
 
 BoardSelector::BoardSelector(QWidget *parent, const QString& initial_board)
     : QDialog(parent) {
-    setWindowTitle("Select Board Cards (Flop, Turn, River)");
+    setWindowTitle("Select Board Cards (Preflop / Flop / Turn / River)");
     setModal(true);
-    resize(720, 360);
+    setMinimumSize(740, 430);
+    resize(780, 450);
 
     setupUI();
 
-    // Parse initial board
     QStringList tokens = initial_board.trimmed().split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
     for (const QString& tok : tokens) {
         if (tok.length() >= 2) {
@@ -27,31 +32,102 @@ BoardSelector::BoardSelector(QWidget *parent, const QString& initial_board)
     updateCardDisplay();
 }
 
-void BoardSelector::setupUI() {
-    setStyleSheet("background-color: #111827; color: #F9FAFB; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;");
+void BoardSelector::setDynamicProperty(QWidget* w, const char* name, const QVariant& value) {
+    if (!w) return;
+    w->setProperty(name, value);
+    w->style()->unpolish(w);
+    w->style()->polish(w);
+}
 
+QString BoardSelector::formatCardLabel(const QString& card_str) const {
+    if (card_str.length() < 2) return card_str;
+    const QStringList suitChars = {"s", "h", "d", "c"};
+    const QStringList suitSymbols = {"♠", "♥", "♦", "♣"};
+    QString rank = card_str.left(1).toUpper();
+    QString suit = card_str.mid(1, 1).toLower();
+    int idx = suitChars.indexOf(suit);
+    return rank + (idx >= 0 ? suitSymbols[idx] : suit);
+}
+
+void BoardSelector::setupUI() {
     QVBoxLayout *mainLayout = new QVBoxLayout(this);
-    mainLayout->setSpacing(16);
-    mainLayout->setContentsMargins(20, 20, 20, 20);
+    mainLayout->setSpacing(14);
+    mainLayout->setContentsMargins(20, 18, 20, 18);
 
     // Header section
-    QLabel *titleLabel = new QLabel("BOARD CARD SELECTOR");
-    titleLabel->setStyleSheet("font-size: 14px; font-weight: bold; color: #60A5FA; letter-spacing: 1px;");
+    QLabel *titleLabel = new QLabel("BOARD CARD SELECTOR (Click a filled slot below to remove)");
+    titleLabel->setObjectName("sectionTitle");
     mainLayout->addWidget(titleLabel);
 
-    selectedCardsDisplay_ = new QLabel();
-    selectedCardsDisplay_->setStyleSheet("background-color: #1F2937; border: 1px solid #374151; border-radius: 8px; padding: 10px; font-size: 15px; font-weight: bold;");
-    mainLayout->addWidget(selectedCardsDisplay_);
+    // Structured Flop / Turn / River Slots Panel
+    QFrame *slotsCard = new QFrame;
+    slotsCard->setObjectName("cardPanel");
+    QHBoxLayout *slotsLayout = new QHBoxLayout(slotsCard);
+    slotsLayout->setContentsMargins(14, 12, 14, 12);
+    slotsLayout->setSpacing(10);
+
+    auto addGroupLabel = [&](const QString& text) {
+        QLabel *lbl = new QLabel(text);
+        lbl->setObjectName("sectionTitle");
+        slotsLayout->addWidget(lbl);
+    };
+
+    addGroupLabel("FLOP");
+    for (int i = 0; i < 3; ++i) {
+        QPushButton *slot = new QPushButton(QString("F%1").arg(i + 1));
+        slot->setProperty("cardSlot", true);
+        slot->setCursor(Qt::PointingHandCursor);
+        connect(slot, &QPushButton::clicked, this, [this, i]() { onSlotClicked(i); });
+        slot_buttons_[i] = slot;
+        slotsLayout->addWidget(slot);
+    }
+
+    slotsLayout->addSpacing(8);
+    addGroupLabel("TURN");
+    slot_buttons_[3] = new QPushButton("T");
+    slot_buttons_[3]->setProperty("cardSlot", true);
+    slot_buttons_[3]->setCursor(Qt::PointingHandCursor);
+    connect(slot_buttons_[3], &QPushButton::clicked, this, [this]() { onSlotClicked(3); });
+    slotsLayout->addWidget(slot_buttons_[3]);
+
+    slotsLayout->addSpacing(8);
+    addGroupLabel("RIVER");
+    slot_buttons_[4] = new QPushButton("R");
+    slot_buttons_[4]->setProperty("cardSlot", true);
+    slot_buttons_[4]->setCursor(Qt::PointingHandCursor);
+    connect(slot_buttons_[4], &QPushButton::clicked, this, [this]() { onSlotClicked(4); });
+    slotsLayout->addWidget(slot_buttons_[4]);
+
+    slotsLayout->addStretch();
+
+    // Randomizers
+    QPushButton *randomFlopBtn = new QPushButton("Random Flop");
+    randomFlopBtn->setProperty("variant", "subtle");
+    randomFlopBtn->setProperty("compact", true);
+    connect(randomFlopBtn, &QPushButton::clicked, this, &BoardSelector::onRandomFlopClicked);
+    slotsLayout->addWidget(randomFlopBtn);
+
+    randomTurnBtn_ = new QPushButton("+ Turn");
+    randomTurnBtn_->setProperty("variant", "subtle");
+    randomTurnBtn_->setProperty("compact", true);
+    connect(randomTurnBtn_, &QPushButton::clicked, this, &BoardSelector::onRandomTurnClicked);
+    slotsLayout->addWidget(randomTurnBtn_);
+
+    randomRiverBtn_ = new QPushButton("+ River");
+    randomRiverBtn_->setProperty("variant", "subtle");
+    randomRiverBtn_->setProperty("compact", true);
+    connect(randomRiverBtn_, &QPushButton::clicked, this, &BoardSelector::onRandomRiverClicked);
+    slotsLayout->addWidget(randomRiverBtn_);
+
+    mainLayout->addWidget(slotsCard);
 
     statusLabel_ = new QLabel();
-    statusLabel_->setStyleSheet("color: #9CA3AF; font-size: 12px;");
     mainLayout->addWidget(statusLabel_);
 
-    // Card Grid: 4 rows (suits: s, h, d, c) x 13 ranks (A, K, Q, J, T, 9, 8, 7, 6, 5, 4, 3, 2)
+    // 4x13 Deck Matrix
     const QStringList ranks = {"A", "K", "Q", "J", "T", "9", "8", "7", "6", "5", "4", "3", "2"};
     const QStringList suits = {"s", "h", "d", "c"};
     const QStringList suitSymbols = {"♠", "♥", "♦", "♣"};
-    const QStringList suitColors = {"#F3F4F6", "#EF4444", "#38BDF8", "#34D399"};
 
     QGridLayout *gridLayout = new QGridLayout();
     gridLayout->setSpacing(6);
@@ -62,23 +138,12 @@ void BoardSelector::setupUI() {
             QString displayStr = ranks[r] + suitSymbols[s];
 
             QPushButton *btn = new QPushButton(displayStr);
-            btn->setFixedSize(48, 38);
+            btn->setMinimumSize(46, 38);
+            btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
             btn->setCursor(Qt::PointingHandCursor);
-
-            QString baseStyle = QString(
-                "QPushButton {"
-                "  background-color: #1F2937;"
-                "  color: %1;"
-                "  border: 1px solid #374151;"
-                "  border-radius: 6px;"
-                "  font-size: 13px;"
-                "  font-weight: bold;"
-                "}"
-                "QPushButton:hover {"
-                "  background-color: #374151;"
-                "}"
-            ).arg(suitColors[s]);
-            btn->setStyleSheet(baseStyle);
+            btn->setProperty("cardButton", true);
+            btn->setProperty("cardSuit", suits[s]);
+            btn->setProperty("cardSelected", false);
 
             connect(btn, &QPushButton::clicked, this, [this, cardStr]() {
                 onCardClicked(cardStr);
@@ -88,26 +153,26 @@ void BoardSelector::setupUI() {
             gridLayout->addWidget(btn, s, r);
         }
     }
-    mainLayout->addLayout(gridLayout);
+    mainLayout->addLayout(gridLayout, 1);
 
     // Bottom action bar
     QHBoxLayout *bottomLayout = new QHBoxLayout();
-    bottomLayout->setSpacing(12);
+    bottomLayout->setSpacing(10);
 
-    QPushButton *clearBtn = new QPushButton("Clear All");
-    clearBtn->setStyleSheet("background-color: #374151; color: #E5E7EB; border: 1px solid #4B5563; border-radius: 6px; padding: 8px 16px; font-weight: bold;");
+    QPushButton *clearBtn = new QPushButton("Clear (Preflop)");
+    clearBtn->setProperty("variant", "subtle");
     connect(clearBtn, &QPushButton::clicked, this, &BoardSelector::onClearClicked);
     bottomLayout->addWidget(clearBtn);
 
     bottomLayout->addStretch();
 
     QPushButton *cancelBtn = new QPushButton("Cancel");
-    cancelBtn->setStyleSheet("background-color: #374151; color: #9CA3AF; border: 1px solid #4B5563; border-radius: 6px; padding: 8px 16px; font-weight: bold;");
+    cancelBtn->setProperty("variant", "subtle");
     connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
     bottomLayout->addWidget(cancelBtn);
 
     confirmButton_ = new QPushButton("Confirm Board");
-    confirmButton_->setStyleSheet("background-color: #2563EB; color: #FFFFFF; border: 1px solid #3B82F6; border-radius: 6px; padding: 8px 24px; font-weight: bold;");
+    confirmButton_->setProperty("variant", "primary");
     connect(confirmButton_, &QPushButton::clicked, this, &BoardSelector::onConfirmClicked);
     bottomLayout->addWidget(confirmButton_);
 
@@ -119,11 +184,60 @@ void BoardSelector::onCardClicked(const QString& card_str) {
         selected_cards_.removeAll(card_str);
     } else {
         if (selected_cards_.size() >= 5) {
-            return; // max 5 cards
+            return;
         }
         selected_cards_.append(card_str);
     }
     updateCardDisplay();
+}
+
+void BoardSelector::onSlotClicked(int slot_idx) {
+    if (slot_idx >= 0 && slot_idx < selected_cards_.size()) {
+        selected_cards_.removeAt(slot_idx);
+        updateCardDisplay();
+    }
+}
+
+void BoardSelector::onRandomFlopClicked() {
+    QStringList allCards = card_buttons_.keys();
+    selected_cards_.clear();
+    while (selected_cards_.size() < 3 && !allCards.isEmpty()) {
+        int idx = QRandomGenerator::global()->bounded(allCards.size());
+        selected_cards_.append(allCards.takeAt(idx));
+    }
+    updateCardDisplay();
+}
+
+void BoardSelector::onRandomTurnClicked() {
+    if (selected_cards_.size() < 3) {
+        onRandomFlopClicked();
+    }
+    if (selected_cards_.size() == 3) {
+        QStringList remaining;
+        for (const QString& k : card_buttons_.keys()) {
+            if (!selected_cards_.contains(k)) remaining.append(k);
+        }
+        if (!remaining.isEmpty()) {
+            selected_cards_.append(remaining.at(QRandomGenerator::global()->bounded(remaining.size())));
+        }
+        updateCardDisplay();
+    }
+}
+
+void BoardSelector::onRandomRiverClicked() {
+    if (selected_cards_.size() < 4) {
+        onRandomTurnClicked();
+    }
+    if (selected_cards_.size() == 4) {
+        QStringList remaining;
+        for (const QString& k : card_buttons_.keys()) {
+            if (!selected_cards_.contains(k)) remaining.append(k);
+        }
+        if (!remaining.isEmpty()) {
+            selected_cards_.append(remaining.at(QRandomGenerator::global()->bounded(remaining.size())));
+        }
+        updateCardDisplay();
+    }
 }
 
 void BoardSelector::onClearClicked() {
@@ -132,7 +246,8 @@ void BoardSelector::onClearClicked() {
 }
 
 void BoardSelector::onConfirmClicked() {
-    if (selected_cards_.size() >= 3 && selected_cards_.size() <= 5) {
+    int n = selected_cards_.size();
+    if (n == 0 || (n >= 3 && n <= 5)) {
         accept();
     }
 }
@@ -142,83 +257,54 @@ QString BoardSelector::getSelectedBoard() const {
 }
 
 void BoardSelector::updateCardDisplay() {
-    const QStringList suitSymbols = {"♠", "♥", "♦", "♣"};
-    const QStringList suitChars = {"s", "h", "d", "c"};
-    const QStringList suitColors = {"#F3F4F6", "#EF4444", "#38BDF8", "#34D399"};
-
-    // Update button styles
     for (auto it = card_buttons_.begin(); it != card_buttons_.end(); ++it) {
-        QString cardStr = it.key();
-        QPushButton *btn = it.value();
-        QChar suitChar = cardStr.at(1);
-        int suitIdx = suitChars.indexOf(suitChar);
-        QString color = (suitIdx >= 0) ? suitColors[suitIdx] : "#FFFFFF";
+        bool selected = selected_cards_.contains(it.key());
+        setDynamicProperty(it.value(), "cardSelected", selected);
+    }
 
-        if (selected_cards_.contains(cardStr)) {
-            btn->setStyleSheet(QString(
-                "QPushButton {"
-                "  background-color: #2563EB;"
-                "  color: #FFFFFF;"
-                "  border: 2px solid #60A5FA;"
-                "  border-radius: 6px;"
-                "  font-size: 13px;"
-                "  font-weight: bold;"
-                "}"
-            ));
+    const QStringList placeholders = {"F1", "F2", "F3", "T", "R"};
+    for (int i = 0; i < 5; ++i) {
+        QPushButton *slot = slot_buttons_[i];
+        if (i < selected_cards_.size()) {
+            QString cardStr = selected_cards_[i];
+            slot->setText(formatCardLabel(cardStr));
+            slot->setToolTip("Click to remove " + formatCardLabel(cardStr));
+            setDynamicProperty(slot, "filled", true);
+            setDynamicProperty(slot, "cardSuit", cardStr.right(1).toLower());
         } else {
-            btn->setStyleSheet(QString(
-                "QPushButton {"
-                "  background-color: #1F2937;"
-                "  color: %1;"
-                "  border: 1px solid #374151;"
-                "  border-radius: 6px;"
-                "  font-size: 13px;"
-                "  font-weight: bold;"
-                "}"
-                "QPushButton:hover {"
-                "  background-color: #374151;"
-                "}"
-            ).arg(color));
+            slot->setText(placeholders[i]);
+            slot->setToolTip("");
+            setDynamicProperty(slot, "filled", false);
+            setDynamicProperty(slot, "cardSuit", QVariant());
         }
     }
 
-    // Update display HTML
-    if (selected_cards_.isEmpty()) {
-        selectedCardsDisplay_->setText("<span style=\"color: #6B7280;\">No cards selected. Click cards below to add (3 for Flop, 4 for Turn, 5 for River).</span>");
-    } else {
-        QString html = "Selected: ";
-        for (const QString& cardStr : selected_cards_) {
-            QChar rank = cardStr.at(0);
-            QChar suitChar = cardStr.at(1);
-            int suitIdx = suitChars.indexOf(suitChar);
-            QString symbol = (suitIdx >= 0) ? suitSymbols[suitIdx] : "";
-            QString color = (suitIdx >= 0) ? suitColors[suitIdx] : "#FFFFFF";
-            html += QString("<span style=\"background-color: #374151; color: %1; padding: 3px 8px; border-radius: 4px; border: 1px solid #4B5563; margin-right: 6px;\">%2%3</span> ").arg(color, QString(rank), symbol);
-        }
-        selectedCardsDisplay_->setText(html);
-    }
-
-    // Status text & Confirm state
     int count = selected_cards_.size();
+    randomTurnBtn_->setEnabled(count <= 3);
+    randomRiverBtn_->setEnabled(count <= 4);
+
     if (count == 0) {
-        statusLabel_->setText("Select at least 3 cards to solve a board.");
-        statusLabel_->setStyleSheet("color: #9CA3AF; font-size: 12px;");
-        confirmButton_->setEnabled(false);
+        statusLabel_->setObjectName("badgeInfo");
+        statusLabel_->setText("Preflop ready (0 board cards) — or pick 3–5 cards for Flop / Turn / River.");
+        confirmButton_->setEnabled(true);
     } else if (count < 3) {
-        statusLabel_->setText(QString("Selected %1 cards — need at least 3 cards for a Flop.").arg(count));
-        statusLabel_->setStyleSheet("color: #F59E0B; font-size: 12px; font-weight: bold;");
+        statusLabel_->setObjectName("badgeWarning");
+        statusLabel_->setText(QString("Selected %1 cards — select %2 more card(s) to complete a Flop, or Clear for Preflop.")
+                                  .arg(count).arg(3 - count));
         confirmButton_->setEnabled(false);
     } else if (count == 3) {
-        statusLabel_->setText("Flop board ready (3 cards). You can add 1 more for Turn or 2 more for River.");
-        statusLabel_->setStyleSheet("color: #10B981; font-size: 12px; font-weight: bold;");
+        statusLabel_->setObjectName("badgeSuccess");
+        statusLabel_->setText("Flop board ready (3 cards). Optional: add 1 card for Turn or 2 for River.");
         confirmButton_->setEnabled(true);
     } else if (count == 4) {
-        statusLabel_->setText("Turn board ready (4 cards: 3 Flop + 1 Turn). You can add 1 more for River.");
-        statusLabel_->setStyleSheet("color: #10B981; font-size: 12px; font-weight: bold;");
+        statusLabel_->setObjectName("badgeSuccess");
+        statusLabel_->setText("Turn board ready (4 cards). Optional: add 1 card for River.");
         confirmButton_->setEnabled(true);
-    } else if (count == 5) {
-        statusLabel_->setText("River board ready (5 cards: 3 Flop + 1 Turn + 1 River). Complete board!");
-        statusLabel_->setStyleSheet("color: #10B981; font-size: 12px; font-weight: bold;");
+    } else {
+        statusLabel_->setObjectName("badgeSuccess");
+        statusLabel_->setText("River board ready (5 cards). Complete board.");
         confirmButton_->setEnabled(true);
     }
+    statusLabel_->style()->unpolish(statusLabel_);
+    statusLabel_->style()->polish(statusLabel_);
 }

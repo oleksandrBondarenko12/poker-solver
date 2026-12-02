@@ -2,9 +2,10 @@
 #define BOARDSELECTOR_H
 
 #include <QDialog>
+#include <QMap>
 #include <QString>
 #include <QStringList>
-#include <QMap>
+#include <array>
 
 class QPushButton;
 class QLabel;
@@ -19,17 +20,25 @@ public:
 
 private slots:
     void onCardClicked(const QString& card_str);
+    void onSlotClicked(int slot_idx);
+    void onRandomFlopClicked();
+    void onRandomTurnClicked();
+    void onRandomRiverClicked();
     void onClearClicked();
     void onConfirmClicked();
 
 private:
     void setupUI();
     void updateCardDisplay();
+    void setDynamicProperty(QWidget* w, const char* name, const QVariant& value);
+    QString formatCardLabel(const QString& card_str) const;
 
     QStringList selected_cards_;
     QMap<QString, QPushButton*> card_buttons_;
-    QLabel *selectedCardsDisplay_;
+    std::array<QPushButton*, 5> slot_buttons_{};
     QLabel *statusLabel_;
+    QPushButton *randomTurnBtn_;
+    QPushButton *randomRiverBtn_;
     QPushButton *confirmButton_;
 };
 

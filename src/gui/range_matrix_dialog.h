@@ -2,19 +2,36 @@
 #define RANGESELECTOR_H
 
 #include <QDialog>
+#include <QLabel>
+#include <QPushButton>
+#include <QSlider>
+#include <QStyledItemDelegate>
 #include <QTableWidget>
 #include <QTextEdit>
-#include <QSlider>
-#include <QPushButton>
-#include <QLabel>
+#include <array>
+#include <vector>
+
+class QComboBox;
+
+class RangeCellDelegate : public QStyledItemDelegate {
+    Q_OBJECT
+public:
+    explicit RangeCellDelegate(QObject *parent = nullptr) : QStyledItemDelegate(parent) {}
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override;
+};
 
 class RangeSelector : public QDialog {
     Q_OBJECT
 
 public:
-    RangeSelector(QWidget *parent = nullptr, bool isIP = true);
+    explicit RangeSelector(QWidget *parent = nullptr,
+                           bool isIP = true,
+                           std::vector<int> board_ints = {});
     QString getSelectedRange() const { return selectedRange_; }
     void setSelectedRange(const QString& range);
+
+protected:
+    bool eventFilter(QObject *obj, QEvent *event) override;
 
 private slots:
     void confirmSelection();
@@ -22,31 +39,41 @@ private slots:
     void exportRange();
     void importRange();
     void openRangeFolder();
-    void updateRange();
+    void updateRangeFromText();
     void onSliderValueChanged(int value);
-    void onCellClicked(int row, int column);
+    void onPresetSelected(int index);
 
 private:
-    QTextEdit *rangeText;
-    QSlider *rangeSlider;
-    QTableWidget *rangeTable;
-    QLabel *sliderValueLabel;
-    
-    // Store the ranks for easy access
-    const QStringList ranks = {"A", "K", "Q", "J", "T", "9", "8", "7", "6", "5", "4", "3", "2"};
-    
-    void setupUI();
+    void setupUI(bool isIP);
     void setupRangeTable();
-    void applyStyles();
-    QString getCellId(int row, int column) const;
-    bool isPair(int row, int column) const;
-    bool isSuited(int row, int column) const;
-    QColor getDefaultCellColor(int row, int column) const;
+    void updateTableCellSizes();
+    void paintCell(int row, int column, double weight);
     void syncTableToText();
     void syncTextToTable();
+    void updateValidationAndStats();
+    QString getCellId(int row, int column) const;
+    QString getRangesDirectory() const;
+
+    QTextEdit *rangeText;
+    QSlider *rangeSlider;
+    QLabel *sliderValueLabel;
+    QLabel *statsLabel;
+    QComboBox *presetCombo;
+    QPushButton *confirmButton;
+    QTableWidget *rangeTable;
+    RangeCellDelegate *cellDelegate;
+
+    const QStringList ranks = {"A", "K", "Q", "J", "T", "9", "8", "7", "6", "5", "4", "3", "2"};
+    std::array<std::array<double, 13>, 13> weights_{};
+    QStringList extra_specific_combos_;
+    std::vector<int> board_ints_;
 
     QString selectedRange_;
+    double brushWeight_ = 1.0;
     bool updatingText_ = false;
+    bool isDragging_ = false;
+    double dragTargetWeight_ = 1.0;
+    bool dragModified_ = false;
 };
 
-#endif // RANGESELECTOR_H 
+#endif // RANGESELECTOR_H
